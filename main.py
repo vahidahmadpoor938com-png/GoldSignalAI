@@ -38,7 +38,7 @@ footer{visibility:hidden}
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
-def get_json(url, params=None, timeout=18):
+def get_json(url, params=None, timeout=10):
     r = requests.get(url, params=params, timeout=timeout,
                      headers={"User-Agent": "GoldSignalAI/1.1"})
     r.raise_for_status()
@@ -284,34 +284,88 @@ with right:
         show = not stale and signal["side"] != "WAIT"
         col.metric(name, fmt(val) if show else "—")
 
-st.markdown("### 📊 نمودار کندلی XAU/USD")
-fig = go.Figure(data=[go.Candlestick(
-    x=candles.index, open=candles["Open"], high=candles["High"],
-    low=candles["Low"], close=candles["Close"], name="XAU/USD"
-)])
-fig.add_trace(go.Scatter(
-    x=candles.index, y=candles["EMA20"], name="EMA 20", line=dict(width=1.5)
+st.markdown("### 📊 نمودار اختصاصی XAU/USD همراه سیگنال")
+fig = go.Figure()
+fig.add_trace(go.Candlestick(
+    x=candles.index,
+    open=candles["Open"], high=candles["High"],
+    low=candles["Low"], close=candles["Close"],
+    name="XAU/USD"
 ))
 fig.add_trace(go.Scatter(
-    x=candles.index, y=candles["EMA50"], name="EMA 50", line=dict(width=1.5)
+    x=candles.index, y=candles["EMA20"],
+    name="EMA 20", line=dict(width=1.4)
 ))
-if not stale and signal["side"] != "WAIT":
-    fig.add_hline(y=signal["entry"], line_dash="dash", annotation_text="ENTRY")
-    fig.add_hline(y=signal["sl"], line_dash="dash", line_color="red", annotation_text="SL")
-    for i, target in enumerate(signal["targets"], 1):
+fig.add_trace(go.Scatter(
+    x=candles.index, y=candles["EMA50"],
+    name="EMA 50", line=dict(width=1.4)
+))
+
+# Place the latest confirmed signal marker on the most recent candle.
+last_time = candles.index[-1]
+last_low = float(candles["Low"].iloc[-1])
+last_high = float(candles["High"].iloc[-1])
+signal_is_actionable = (not stale and signal["side"] in ("BUY", "SELL"))
+
+if signal_is_actionable:
+    is_buy = signal["side"] == "BUY"
+    marker_y = last_low * 0.999 if is_buy else last_high * 1.001
+    fig.add_trace(go.Scatter(
+        x=[last_time], y=[marker_y],
+        mode="markers+text",
+        name="سیگنال",
+        text=["BUY / خرید" if is_buy else "SELL / فروش"],
+        textposition="bottom center" if is_buy else "top center",
+        marker=dict(
+            symbol="triangle-up" if is_buy else "triangle-down",
+            size=16,
+            color="#00d7a4" if is_buy else "#ff5364",
+            line=dict(width=1, color="#ffffff")
+        ),
+        textfont=dict(size=12, color="#ffffff"),
+        hovertemplate="%{text}<br>زمان: %{x}<br>سطح: %{y:.2f}<extra></extra>"
+    ))
+    levels = [
+        ("ENTRY", signal["entry"], "#f6c344", "dash"),
+        ("SL", signal["sl"], "#ff5364", "dash"),
+        ("TP1", signal["targets"][0], "#00d7a4", "dot"),
+        ("TP2", signal["targets"][1], "#00d7a4", "dot"),
+        ("TP3", signal["targets"][2], "#00d7a4", "dot"),
+    ]
+    for level_name, level_value, level_color, dash in levels:
         fig.add_hline(
-            y=target, line_dash="dot", line_color="#00d7a4",
-            annotation_text=f"TP{i}"
+            y=level_value, line_dash=dash, line_color=level_color,
+            annotation_text=f"{level_name} {level_value:.2f}",
+            annotation_position="right"
         )
+else:
+    fig.add_annotation(
+        text="سیگنال فعال نیست؛ داده قدیمی است یا شرایط ورود کامل نیست.",
+        xref="paper", yref="paper", x=0.5, y=1.08,
+        showarrow=False, font=dict(color="#f6c344", size=12)
+    )
+
 fig.update_layout(
-    template="plotly_dark", height=470,
-    margin=dict(l=8, r=8, t=20, b=8),
-    paper_bgcolor="#071321", plot_bgcolor="#071321",
+    template="plotly_dark",
+    height=500,
+    margin=dict(l=8, r=55, t=42, b=8),
+    paper_bgcolor="#071321",
+    plot_bgcolor="#071321",
     xaxis_rangeslider_visible=False,
-    legend=dict(orientation="h", y=1.08, x=0),
-    font=dict(family="Vazirmatn", color="#dce8f7")
+    legend=dict(orientation="h", y=1.12, x=0),
+    font=dict(family="Vazirmatn", color="#dce8f7"),
+    xaxis_title="زمان",
+    yaxis_title="قیمت (دلار/اونس)",
+    hovermode="x unified"
 )
-st.plotly_chart(fig, use_container_width=True)
+fig.update_xaxes(showgrid=True, gridcolor="#1b3043")
+fig.update_yaxes(showgrid=True, gridcolor="#1b3043")
+st.plotly_chart(fig, use_container_width=True, config={
+    "responsive": True,
+    "displaylogo": False,
+    "scrollZoom": True
+})
+st.caption("علامت BUY/SELL و خطوط ENTRY، SL و TP فقط هنگام معتبر بودن داده و فعال بودن سیگنال نمایش داده می‌شوند. این علامت، سیگنال فعلی روی آخرین کندل است و تاریخچه بک‌تست‌شده نیست.")
 
 st.markdown("### 🔎 بررسی منبع دوم قیمت")
 try:
