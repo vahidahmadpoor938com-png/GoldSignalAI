@@ -10,6 +10,21 @@ st.set_page_config(
     layout="wide"
 )
 
+st.subheader("ربات هوشمند تحلیل و سیگنال طلا")
+
+st.subheader("📈 نمودار زنده طلا - TradingView")
+
+components.html("""
+<iframe
+src="https://www.tradingview.com/widgetembed/?symbol=OANDA%3AXAUUSD&interval=15&theme=dark&style=1&locale=fa_IR&allow_symbol_change=1&hide_top_toolbar=0&hide_side_toolbar=0"
+width="100%"
+height="550"
+frameborder="0"
+allowtransparency="true"
+scrolling="no">
+</iframe>
+""", height=560)
+
 st.title("🥇 ربات هوشمند سیگنال طلا")
 st.caption("تحلیل تکنیکال XAUUSD")
 
