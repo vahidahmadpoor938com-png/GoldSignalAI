@@ -27,12 +27,9 @@ html,body,[class*="css"]{font-family:'Vazirmatn',sans-serif;direction:rtl}
 .signal{border:1px solid #00c995;border-radius:18px;background:linear-gradient(120deg,#062a2b,#0b1a2a);padding:18px;text-align:center}
 .muted{color:#9eafc5;font-size:13px}div[data-testid="stMetric"]{background:#071522;border:1px solid #20384b;padding:12px;border-radius:14px}
 .stButton>button{background:linear-gradient(90deg,#f6ae18,#ffd45b);color:#17120a;border:0;border-radius:12px;font-weight:800;min-height:44px;width:100%}
-[data-testid="stSidebar"]{width:min(320px,85vw)!important;min-width:0!important;max-width:85vw!important}
 [data-testid="stSidebar"] *{direction:rtl;text-align:right}
 [data-testid="stSidebar"] label{white-space:normal!important;overflow-wrap:anywhere}
-@media(max-width:700px){
- [data-testid="stSidebar"]{width:min(300px,85vw)!important;min-width:0!important;max-width:85vw!important}
- .block-container{padding-left:1rem;padding-right:1rem}
+@media(max-width:700px){.block-container{padding-left:1rem;padding-right:1rem}
  [data-testid="stHorizontalBlock"]{flex-wrap:wrap;gap:.5rem}
  [data-testid="stColumn"]{min-width:min(100%,145px)!important;flex:1 1 145px!important}
 }
