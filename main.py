@@ -601,7 +601,6 @@ st.plotly_chart(
         "modeBarButtonsToRemove": ["lasso2d", "select2d"],
     },
 )
-
 st.caption(
     "منبع قیمت و کندل MarketAPI است. سیگنال روی آخرین کندل معتبر نمایش داده می‌شود "
     "و نتیجه بک‌تست نیست."
