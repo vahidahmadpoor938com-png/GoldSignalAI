@@ -1,0 +1,541 @@
+import os
+from datetime import datetime, timedelta, timezone
+
+import requests
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+from streamlit_autorefresh import st_autorefresh
+
+st.set_page_config(
+    page_title="GoldSignal AI | XAUUSD",
+    page_icon="🥇",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+API = "https://api.marketapi.app/v1"
+TFS = {
+    "۵ دقیقه": ("M5", 5),
+    "۱۵ دقیقه": ("M15", 5),
+    "۱ ساعت": ("H1", 92),
+    "۴ ساعت": ("H4", 92),
+    "روزانه": ("D1", 365),
+}
+
+# Keep the page direction RTL, but preserve normal layout direction inside
+# Streamlit columns so mobile columns cannot collapse into narrow vertical strips.
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700&display=swap');
+
+html, body, [class*="css"] {
+    font-family: 'Vazirmatn', sans-serif;
+}
+.stApp {
+    background: radial-gradient(circle at 85% 0%, #14243a 0, #06111f 38%, #030914 100%);
+    color: #edf3ff;
+}
+.main .block-container {
+    direction: rtl;
+    max-width: 1180px;
+    padding: .8rem 1rem 1.2rem;
+}
+[data-testid="stHorizontalBlock"] {
+    direction: ltr;
+    flex-wrap: wrap;
+    gap: .65rem;
+}
+[data-testid="stColumn"] {
+    min-width: 0;
+}
+.hero, .panel {
+    background: linear-gradient(120deg, #081321, #0d1d30);
+    border: 1px solid #253b50;
+    border-radius: 16px;
+    padding: 14px;
+    margin-bottom: 10px;
+}
+.gold { color: #ffbf26; font-weight: 700; }
+.signal {
+    border: 1px solid #00c995;
+    border-radius: 14px;
+    background: #08272b;
+    padding: 13px;
+    text-align: center;
+}
+.muted { color: #9eafc5; font-size: 11px; }
+div[data-testid="stMetric"] {
+    background: #071522;
+    border: 1px solid #20384b;
+    padding: 10px;
+    border-radius: 11px;
+    direction: rtl;
+    text-align: right;
+}
+[data-testid="stMetricLabel"] { font-size: 12px !important; }
+[data-testid="stMetricValue"] {
+    font-size: 17px !important;
+    direction: ltr;
+    text-align: right;
+    unicode-bidi: plaintext;
+}
+.stButton > button {
+    background: linear-gradient(90deg, #f6ae18, #ffd45b);
+    color: #17120a;
+    border: 0;
+    border-radius: 10px;
+    font-weight: 700;
+    min-height: 40px;
+    font-size: 13px;
+    width: 100%;
+}
+@media (max-width: 700px) {
+    .main .block-container {
+        padding-left: .65rem;
+        padding-right: .65rem;
+    }
+    [data-testid="stHorizontalBlock"] {
+        flex-wrap: wrap !important;
+        gap: .55rem !important;
+    }
+    [data-testid="stColumn"] {
+        min-width: min(100%, 245px) !important;
+        flex: 1 1 245px !important;
+    }
+    [data-testid="stMetricValue"] {
+        font-size: 16px !important;
+    }
+    .hero, .panel { padding: 11px; }
+}
+footer { visibility: hidden; }
+</style>
+""", unsafe_allow_html=True)
+
+
+def api_key():
+    key = os.getenv("MARKETAPI_KEY", "")
+    try:
+        key = key or st.secrets.get("MARKETAPI_KEY", "")
+    except Exception:
+        pass
+    return key.strip()
+
+
+def request_api(path, params, key):
+    response = requests.get(
+        API + path,
+        params=params,
+        timeout=15,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "User-Agent": "GoldSignalAI/2.1",
+        },
+    )
+    response.raise_for_status()
+    obj = response.json()
+    if not isinstance(obj, dict) or obj.get("status") == "error":
+        message = (
+            obj.get("detail", obj.get("message", "پاسخ نامعتبر MarketAPI"))
+            if isinstance(obj, dict)
+            else "پاسخ نامعتبر"
+        )
+        raise ValueError(message)
+    return obj
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def quote_data(key):
+    obj = request_api("/prices/latest", {"symbols": "XAUUSD"}, key)
+    rows = obj.get("data") or []
+    if not rows:
+        raise ValueError("قیمت زنده XAUUSD در پاسخ وجود ندارد.")
+
+    quote = rows[0]
+    bid_raw = quote.get("bid")
+    ask_raw = quote.get("ask")
+    last_raw = quote.get("last")
+
+    bid = float(bid_raw) if bid_raw not in (None, "") else None
+    ask = float(ask_raw) if ask_raw not in (None, "") else None
+    last = float(last_raw) if last_raw not in (None, "") else None
+
+    price = last
+    if price is None and bid is not None and ask is not None:
+        price = (bid + ask) / 2
+    if price is None:
+        price = bid if bid is not None else ask
+    if price is None:
+        raise ValueError("قیمت معتبر دریافت نشد.")
+
+    return {
+        "price": price,
+        "bid": bid,
+        "ask": ask,
+        "time": quote.get("time"),
+        "status": str(quote.get("status", "UNKNOWN")).upper(),
+    }
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def candles_data(key, tf, days):
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    params = {
+        "symbol": "XAUUSD",
+        "timeframe": tf,
+        "from": start.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "to": end.isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }
+    obj = request_api("/bars", params, key)
+    rows = obj.get("data") or obj.get("bars") or obj.get("results") or []
+    if isinstance(rows, dict):
+        rows = rows.get("bars") or rows.get("data") or []
+    if not rows:
+        raise ValueError(
+            "کندل‌ها دریافت نشدند؛ دسترسی read:ohlcv و نماد XAUUSD را بررسی کنید."
+        )
+
+    frame = pd.DataFrame(rows)
+    names = {
+        "time": ("time", "t", "timestamp", "datetime"),
+        "Open": ("open", "o"),
+        "High": ("high", "h"),
+        "Low": ("low", "l"),
+        "Close": ("close", "c"),
+    }
+    for destination, candidates in names.items():
+        source = next((name for name in candidates if name in frame.columns), None)
+        if source is None:
+            raise ValueError(
+                "ساختار کندل ناشناخته است: " + ", ".join(map(str, frame.columns))
+            )
+        frame[destination] = frame[source]
+
+    if pd.api.types.is_numeric_dtype(frame["time"]):
+        unit = "ms" if float(frame["time"].dropna().iloc[-1]) > 1e11 else "s"
+        frame["time"] = pd.to_datetime(frame["time"], unit=unit, utc=True)
+    else:
+        frame["time"] = pd.to_datetime(frame["time"], utc=True)
+
+    for column in ("Open", "High", "Low", "Close"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+
+    return (
+        frame.dropna(subset=["time", "Open", "High", "Low", "Close"])
+        .sort_values("time")
+        .drop_duplicates("time")
+        .set_index("time")[["Open", "High", "Low", "Close"]]
+    )
+
+
+def analyse(frame):
+    x = frame.copy()
+    x["EMA20"] = x.Close.ewm(span=20, adjust=False).mean()
+    x["EMA50"] = x.Close.ewm(span=50, adjust=False).mean()
+
+    delta = x.Close.diff()
+    up = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    down = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    x["RSI"] = (100 - 100 / (1 + up / down.replace(0, float("nan")))).fillna(50)
+
+    macd = (
+        x.Close.ewm(span=12, adjust=False).mean()
+        - x.Close.ewm(span=26, adjust=False).mean()
+    )
+    x["MACD"] = macd
+    x["MACD_SIGNAL"] = macd.ewm(span=9, adjust=False).mean()
+
+    previous = x.Close.shift(1)
+    true_range = pd.concat(
+        [
+            x.High - x.Low,
+            (x.High - previous).abs(),
+            (x.Low - previous).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    x["ATR"] = true_range.ewm(alpha=1 / 14, adjust=False).mean()
+
+    last = x.iloc[-1]
+    bullish = sum([
+        last.EMA20 > last.EMA50,
+        last.Close > last.EMA20,
+        last.MACD > last.MACD_SIGNAL,
+        50 <= last.RSI <= 70,
+    ])
+    bearish = sum([
+        last.EMA20 < last.EMA50,
+        last.Close < last.EMA20,
+        last.MACD < last.MACD_SIGNAL,
+        30 <= last.RSI <= 50,
+    ])
+
+    side, score = (
+        ("BUY", bullish)
+        if bullish >= 3
+        else (("SELL", bearish) if bearish >= 3 else ("WAIT", max(bullish, bearish)))
+    )
+
+    entry = float(last.Close)
+    atr = max(float(last.ATR), entry * 0.0005)
+    direction = 1 if side == "BUY" else (-1 if side == "SELL" else 0)
+    stop_loss = entry - direction * 1.5 * atr if direction else None
+    targets = (
+        [entry + direction * multiple * atr for multiple in (1.5, 3, 4.5)]
+        if direction
+        else []
+    )
+
+    return x, {
+        "side": side,
+        "confidence": score * 25,
+        "entry": entry,
+        "sl": stop_loss,
+        "tps": targets,
+        "rsi": float(last.RSI),
+        "ema20": float(last.EMA20),
+        "ema50": float(last.EMA50),
+        "trend": "صعودی" if last.EMA20 > last.EMA50 else "نزولی",
+    }
+
+
+def money(value):
+    return f"{value:,.2f}" if value is not None else "—"
+
+
+st.markdown(
+    '<div class="hero"><b style="font-size:21px">سیگنال هوشمند '
+    '<span class="gold">طلا</span></b><br>'
+    '<span class="muted">سامانه تحلیل تکنیکال XAU/USD · MarketAPI</span></div>',
+    unsafe_allow_html=True,
+)
+
+with st.sidebar:
+    st.markdown("## تنظیمات")
+    tf_label = st.selectbox("تایم‌فریم", list(TFS.keys()), index=0)
+    st.caption("منبع داده: MarketAPI")
+    if st.button("تازه‌سازی دستی"):
+        st.cache_data.clear()
+        st.rerun()
+
+# Refresh UI every 60 seconds; quote and candle requests use their own cache TTL.
+st_autorefresh(interval=60_000, key="market_refresh")
+key = api_key()
+
+if not key:
+    st.warning(
+        "کلید API هنوز تنظیم نشده است. کلید را در Streamlit Secrets "
+        "با نام MARKETAPI_KEY ذخیره کنید."
+    )
+    st.markdown("[ورود به MarketAPI و ساخت کلید رایگان](https://app.marketapi.app/)")
+    st.stop()
+
+tf, days = TFS[tf_label]
+try:
+    with st.spinner("دریافت قیمت و کندل‌های طلا..."):
+        quote = quote_data(key)
+        raw = candles_data(key, tf, days)
+        if len(raw) < 55:
+            raise ValueError("برای تحلیل، حداقل ۵۵ کندل لازم است.")
+        df, signal = analyse(raw)
+except Exception as error:
+    st.error(f"خطا در دریافت داده MarketAPI: {error}")
+    st.info(
+        "در صورت خطای دسترسی، مجوزهای read:latest و read:ohlcv "
+        "و نماد XAUUSD را در تنظیمات API بررسی کنید."
+    )
+    st.stop()
+
+quote_time = pd.to_datetime(quote["time"], utc=True, errors="coerce")
+quote_age = (
+    (datetime.now(timezone.utc) - quote_time.to_pydatetime()).total_seconds()
+    if not pd.isna(quote_time)
+    else 999999
+)
+candle_age = (datetime.now(timezone.utc) - df.index[-1].to_pydatetime()).total_seconds()
+age_limits = {
+    "M5": 1200,
+    "M15": 3600,
+    "H1": 21600,
+    "H4": 64800,
+    "D1": 172800,
+}
+market_closed = quote["status"] == "MARKET_CLOSED"
+stale = (
+    quote["status"] not in ("LIVE", "MARKET_CLOSED")
+    or quote_age > 600
+    or candle_age > (
+        max(age_limits[tf], 72 * 3600) if market_closed else age_limits[tf]
+    )
+)
+
+price = quote["price"]
+candle_close = float(df.Close.iloc[-1])
+gap = abs(price - candle_close) / candle_close * 100 if candle_close else 999
+if gap > 1.2:
+    stale = True
+
+# Quote values are deliberately split into independent cards. This avoids
+# bid/ask digits colliding in RTL layouts and makes each value readable on phones.
+price_col, bid_col, ask_col, status_col = st.columns(4)
+price_col.metric("قیمت MarketAPI", money(price))
+bid_col.metric("قیمت Bid", money(quote["bid"]))
+ask_col.metric("قیمت Ask", money(quote["ask"]))
+status_col.metric(
+    "وضعیت",
+    "بازار بسته" if market_closed else ("زنده" if not stale else "قدیمی/نامعتبر"),
+)
+
+st.caption(
+    f"زمان قیمت: {quote['time'] or 'نامشخص'} UTC · "
+    f"سن قیمت: {int(quote_age) if quote_age < 999999 else 'نامشخص'} ثانیه · "
+    f"آخرین کندل: {df.index[-1].strftime('%Y-%m-%d %H:%M UTC')} · "
+    f"اختلاف قیمت و کندل: {gap:.2f}%"
+)
+
+left, right = st.columns([1, 2])
+with left:
+    st.markdown('<div class="panel"><b>قدرت سیگنال</b>', unsafe_allow_html=True)
+    st.progress(signal["confidence"] / 100)
+    st.markdown(
+        f'<b style="font-size:23px;color:#00d7a4">{signal["confidence"]}%</b><br>'
+        f'<b>روند: {signal["trend"]}</b><br>'
+        f'<span class="muted">RSI {signal["rsi"]:.1f} · '
+        f'EMA20 {money(signal["ema20"])} · EMA50 {money(signal["ema50"])}</span></div>',
+        unsafe_allow_html=True,
+    )
+
+with right:
+    signal_label = {
+        "BUY": "🟢 BUY / خرید",
+        "SELL": "🔴 SELL / فروش",
+        "WAIT": "🟡 WAIT / انتظار",
+    }[signal["side"]]
+    st.markdown(
+        f'<div class="signal"><b style="font-size:21px">{signal_label}</b><br>'
+        f'<span class="muted">EMA · RSI · MACD · ATR · {tf_label}</span></div>',
+        unsafe_allow_html=True,
+    )
+
+    if stale:
+        st.error("داده قدیمی یا ناسازگار است؛ سطوح ورود و خروج غیرفعال‌اند.")
+    elif signal["side"] == "WAIT":
+        st.info("شرایط ورود کامل نیست.")
+    else:
+        st.success(
+            "داده قابل قبول است؛ اسپرد MetaGold را پیش از معامله بررسی کنید."
+        )
+
+    level_columns = st.columns(5)
+    levels = [
+        ("ورود", signal["entry"]),
+        ("حدضرر", signal["sl"]),
+        ("TP1", signal["tps"][0] if signal["tps"] else None),
+        ("TP2", signal["tps"][1] if signal["tps"] else None),
+        ("TP3", signal["tps"][2] if signal["tps"] else None),
+    ]
+    for column, (name, value) in zip(level_columns, levels):
+        column.metric(
+            name,
+            money(value) if not stale and signal["side"] != "WAIT" else "—",
+        )
+
+st.markdown("### نمودار XAU/USD و محل سیگنال")
+figure = go.Figure()
+figure.add_trace(
+    go.Candlestick(
+        x=df.index,
+        open=df.Open,
+        high=df.High,
+        low=df.Low,
+        close=df.Close,
+        name="XAUUSD",
+    )
+)
+figure.add_trace(
+    go.Scatter(x=df.index, y=df.EMA20, name="EMA20", line=dict(width=1.2))
+)
+figure.add_trace(
+    go.Scatter(x=df.index, y=df.EMA50, name="EMA50", line=dict(width=1.2))
+)
+
+if not stale and signal["side"] in ("BUY", "SELL"):
+    is_buy = signal["side"] == "BUY"
+    marker_y = (
+        float(df.Low.iloc[-1]) * 0.999
+        if is_buy
+        else float(df.High.iloc[-1]) * 1.001
+    )
+    figure.add_trace(
+        go.Scatter(
+            x=[df.index[-1]],
+            y=[marker_y],
+            mode="markers+text",
+            name="سیگنال",
+            text=["BUY / خرید" if is_buy else "SELL / فروش"],
+            textposition="bottom center" if is_buy else "top center",
+            marker=dict(
+                symbol="triangle-up" if is_buy else "triangle-down",
+                size=15,
+                color="#00d7a4" if is_buy else "#ff5364",
+            ),
+        )
+    )
+    chart_levels = [
+        ("ENTRY", signal["entry"], "#f6c344", "dash"),
+        ("SL", signal["sl"], "#ff5364", "dash"),
+        ("TP1", signal["tps"][0], "#00d7a4", "dot"),
+        ("TP2", signal["tps"][1], "#00d7a4", "dot"),
+        ("TP3", signal["tps"][2], "#00d7a4", "dot"),
+    ]
+    for name, value, color, dash in chart_levels:
+        figure.add_hline(
+            y=value,
+            line_dash=dash,
+            line_color=color,
+            annotation_text=f"{name} {value:.2f}",
+        )
+else:
+    figure.add_annotation(
+        text="سیگنال فعال نیست؛ داده قدیمی است یا شرایط ورود کامل نیست.",
+        xref="paper",
+        yref="paper",
+        x=0.5,
+        y=1.08,
+        showarrow=False,
+    )
+
+figure.update_layout(
+    template="plotly_dark",
+    height=450,
+    margin=dict(l=8, r=55, t=35, b=8),
+    paper_bgcolor="#071321",
+    plot_bgcolor="#071321",
+    xaxis_rangeslider_visible=False,
+    legend=dict(orientation="h", y=1.12, x=0),
+    font=dict(family="Vazirmatn", size=11, color="#dce8f7"),
+    xaxis_title="زمان",
+    yaxis_title="قیمت (دلار/اونس)",
+    hovermode="x unified",
+)
+figure.update_xaxes(showgrid=True, gridcolor="#1b3043")
+figure.update_yaxes(showgrid=True, gridcolor="#1b3043")
+st.plotly_chart(
+    figure,
+    use_container_width=True,
+    config={"responsive": True, "displaylogo": False, "scrollZoom": True},
+)
+
+st.caption(
+    "منبع قیمت و کندل MarketAPI است. سیگنال روی آخرین کندل معتبر نمایش داده می‌شود "
+    "و نتیجه بک‌تست نیست."
+)
+st.markdown(
+    '<div class="panel"><b>مدیریت ریسک</b><br>'
+    '<span class="muted">این سامانه فقط تحلیل می‌کند و سفارش ثبت نمی‌کند. '
+    'قیمت MarketAPI ممکن است با قیمت اجرایی MetaGold متفاوت باشد. '
+    'حدضرر و اهداف بر پایه ATR هستند و تضمین سود نیستند. '
+    'ابتدا روی حساب دمو آزمایش کنید.</span></div>',
+    unsafe_allow_html=True,
+)
