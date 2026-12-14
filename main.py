@@ -589,6 +589,7 @@ figure.update_yaxes(
     automargin=True,
 )
 
+
 st.plotly_chart(
     figure,
     use_container_width=True,
@@ -598,7 +599,7 @@ st.plotly_chart(
         "scrollZoom": True,
         "doubleClick": "reset",
         "modeBarButtonsToRemove": ["lasso2d", "select2d"],
-
+    },
 )
 
 st.caption(
