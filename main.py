@@ -441,90 +441,164 @@ with right:
             money(value) if not stale and signal["side"] != "WAIT" else "—",
         )
 
-st.markdown("### نمودار XAU/USD و محل سیگنال")
+
+
+st.markdown("### نمودار واضح XAU/USD و محل سیگنال")
+
+# محاسبات اندیکاتورها روی کل داده انجام می‌شود؛ فقط تعداد کندل‌های
+# قابل مشاهده محدود می‌شود تا نمودار در صفحه موبایل خواناتر باشد.
+visible_bars = {"M5": 100, "M15": 100, "H1": 120, "H4": 120, "D1": 180}[tf]
+chart_df = df.tail(visible_bars).copy()
+
 figure = go.Figure()
+
 figure.add_trace(
     go.Candlestick(
-        x=df.index,
-        open=df.Open,
-        high=df.High,
-        low=df.Low,
-        close=df.Close,
-        name="XAUUSD",
+        x=chart_df.index,
+        open=chart_df.Open,
+        high=chart_df.High,
+        low=chart_df.Low,
+        close=chart_df.Close,
+        name="XAU/USD",
+        increasing_line_color="#18c997",
+        decreasing_line_color="#ff5b68",
+        increasing_fillcolor="#18c997",
+        decreasing_fillcolor="#ff5b68",
+        whiskerwidth=0.45,
     )
 )
+
 figure.add_trace(
-    go.Scatter(x=df.index, y=df.EMA20, name="EMA20", line=dict(width=1.2))
+    go.Scatter(
+        x=chart_df.index,
+        y=chart_df.EMA20,
+        name="EMA20",
+        line=dict(width=1.8, color="#f4a340"),
+    )
 )
+
 figure.add_trace(
-    go.Scatter(x=df.index, y=df.EMA50, name="EMA50", line=dict(width=1.2))
+    go.Scatter(
+        x=chart_df.index,
+        y=chart_df.EMA50,
+        name="EMA50",
+        line=dict(width=1.8, color="#25c6b3"),
+    )
 )
 
 if not stale and signal["side"] in ("BUY", "SELL"):
     is_buy = signal["side"] == "BUY"
     marker_y = (
-        float(df.Low.iloc[-1]) * 0.999
+        float(chart_df.Low.iloc[-1]) * 0.9995
         if is_buy
-        else float(df.High.iloc[-1]) * 1.001
+        else float(chart_df.High.iloc[-1]) * 1.0005
     )
+
     figure.add_trace(
         go.Scatter(
-            x=[df.index[-1]],
+            x=[chart_df.index[-1]],
             y=[marker_y],
-            mode="markers+text",
-            name="سیگنال",
-            text=["BUY / خرید" if is_buy else "SELL / فروش"],
-            textposition="bottom center" if is_buy else "top center",
+            mode="markers",
+            name="محل سیگنال",
             marker=dict(
                 symbol="triangle-up" if is_buy else "triangle-down",
                 size=15,
-                color="#00d7a4" if is_buy else "#ff5364",
+                color="#18c997" if is_buy else "#ff5b68",
+                line=dict(width=1, color="#ffffff"),
             ),
+            hovertemplate="محل سیگنال: %{y:.2f}<extra></extra>",
         )
     )
+
     chart_levels = [
         ("ENTRY", signal["entry"], "#f6c344", "dash"),
-        ("SL", signal["sl"], "#ff5364", "dash"),
-        ("TP1", signal["tps"][0], "#00d7a4", "dot"),
-        ("TP2", signal["tps"][1], "#00d7a4", "dot"),
-        ("TP3", signal["tps"][2], "#00d7a4", "dot"),
+        ("SL", signal["sl"], "#ff5b68", "dash"),
+        ("TP1", signal["tps"][0], "#18c997", "dot"),
+        ("TP2", signal["tps"][1], "#18c997", "dot"),
+        ("TP3", signal["tps"][2], "#18c997", "dot"),
     ]
+
     for name, value, color, dash in chart_levels:
         figure.add_hline(
             y=value,
             line_dash=dash,
             line_color=color,
-            annotation_text=f"{name} {value:.2f}",
+            line_width=1.5,
+            opacity=0.95,
+            annotation_text=None,
         )
+
+    st.caption(
+        "سطوح سیگنال — ورود: " + money(signal["entry"])
+        + " | حدضرر: " + money(signal["sl"])
+        + " | TP1: " + money(signal["tps"][0])
+        + " | TP2: " + money(signal["tps"][1])
+        + " | TP3: " + money(signal["tps"][2])
+    )
 else:
     figure.add_annotation(
-        text="سیگنال فعال نیست؛ داده قدیمی است یا شرایط ورود کامل نیست.",
+        text="سیگنال فعال نیست یا داده معتبر نیست.",
         xref="paper",
         yref="paper",
         x=0.5,
-        y=1.08,
+        y=1.06,
         showarrow=False,
+        font=dict(size=11, color="#dce8f7"),
     )
 
 figure.update_layout(
     template="plotly_dark",
-    height=450,
-    margin=dict(l=8, r=55, t=35, b=8),
+    height=560,
+    autosize=True,
+    margin=dict(l=48, r=18, t=58, b=48),
     paper_bgcolor="#071321",
     plot_bgcolor="#071321",
     xaxis_rangeslider_visible=False,
-    legend=dict(orientation="h", y=1.12, x=0),
+    legend=dict(
+        orientation="h",
+        yanchor="bottom",
+        y=1.02,
+        xanchor="left",
+        x=0,
+        font=dict(size=10),
+    ),
     font=dict(family="Vazirmatn", size=11, color="#dce8f7"),
     xaxis_title="زمان",
     yaxis_title="قیمت (دلار/اونس)",
     hovermode="x unified",
+    dragmode="pan",
 )
-figure.update_xaxes(showgrid=True, gridcolor="#1b3043")
-figure.update_yaxes(showgrid=True, gridcolor="#1b3043")
+
+figure.update_xaxes(
+    showgrid=True,
+    gridcolor="#26394c",
+    gridwidth=1,
+    tickfont=dict(size=10),
+    fixedrange=False,
+    rangeslider_visible=False,
+)
+
+figure.update_yaxes(
+    showgrid=True,
+    gridcolor="#26394c",
+    gridwidth=1,
+    tickfont=dict(size=10),
+    side="right",
+    tickformat=",.2f",
+    fixedrange=False,
+    automargin=True,
+)
+
 st.plotly_chart(
     figure,
     use_container_width=True,
-    config={"responsive": True, "displaylogo": False, "scrollZoom": True},
+    config={
+        "responsive": True,
+        "displaylogo": False,
+        "scrollZoom": True,
+        "doubleClick": "reset",
+        "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+
 )
 
 st.caption(
