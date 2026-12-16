@@ -374,6 +374,39 @@ def detect_golden_levels(frame, current_price, max_levels=4):
     return supports, resistances
 
 
+def build_limit_setups(frame, supports, resistances, current_price):
+    """Create pending limit ideas from the nearest confirmed support/resistance."""
+    atr = float(frame["ATR"].iloc[-1])
+    if pd.isna(atr) or atr <= 0:
+        return []
+    setups = []
+    # BUY LIMIT: only below market, at a nearby support zone.
+    if supports:
+        level = min(supports, key=lambda item: abs(current_price - item["price"]))
+        entry = float(level["price"])
+        distance = current_price - entry
+        if 0.10 * atr <= distance <= 2.5 * atr:
+            risk = max(0.65 * atr, entry * 0.0004)
+            setups.append({
+                "side": "BUY LIMIT", "entry": entry, "sl": entry - risk,
+                "tps": [entry + risk, entry + 1.5 * risk, entry + 2 * risk],
+                "zone": "حمایت", "strength": level.get("strength", 0),
+            })
+    # SELL LIMIT: only above market, at a nearby resistance zone.
+    if resistances:
+        level = min(resistances, key=lambda item: abs(item["price"] - current_price))
+        entry = float(level["price"])
+        distance = entry - current_price
+        if 0.10 * atr <= distance <= 2.5 * atr:
+            risk = max(0.65 * atr, entry * 0.0004)
+            setups.append({
+                "side": "SELL LIMIT", "entry": entry, "sl": entry + risk,
+                "tps": [entry - risk, entry - 1.5 * risk, entry - 2 * risk],
+                "zone": "مقاومت", "strength": level.get("strength", 0),
+            })
+    return setups
+
+
 def money(value):
     return f"{value:,.2f}" if value is not None else "—"
 
@@ -454,10 +487,39 @@ stale = (
 
 price = quote["price"]
 support_levels, resistance_levels = detect_golden_levels(df, price)
+limit_setups = build_limit_setups(df, support_levels, resistance_levels, price)
 candle_close = float(df.Close.iloc[-1])
 gap = abs(price - candle_close) / candle_close * 100 if candle_close else 999
 if gap > 1.2:
     stale = True
+
+# Track pending limit ideas in this Streamlit session; no broker order is submitted.
+if "limit_order_states" not in st.session_state:
+    st.session_state.limit_order_states = {}
+limit_events = []
+now_limit = datetime.now(timezone.utc)
+if not stale:
+    for setup in limit_setups:
+        setup_key = f"{tf}|{setup['side']}|{setup['entry']:.2f}"
+        state = st.session_state.limit_order_states.get(setup_key)
+        if state is None:
+            state = {**setup, "status": "در انتظار", "created_at": now_limit.isoformat()}
+            st.session_state.limit_order_states[setup_key] = state
+            limit_events.append(f"{setup['side']} جدید در {money(setup['entry'])}")
+        if state["status"] == "در انتظار":
+            age_hours = (now_limit - datetime.fromisoformat(state["created_at"])).total_seconds() / 3600
+            touched = price <= state["entry"] if state["side"] == "BUY LIMIT" else price >= state["entry"]
+            invalid = price <= state["sl"] if state["side"] == "BUY LIMIT" else price >= state["sl"]
+            if invalid:
+                state["status"] = "باطل‌شده"
+                limit_events.append(f"{state['side']} باطل شد؛ حد ضرر پیش از ورود لمس شد")
+            elif touched:
+                state["status"] = "فعال‌شده"
+                state["filled_at"] = now_limit.isoformat()
+                limit_events.append(f"{state['side']} فعال شد؛ قیمت ورود {money(state['entry'])}")
+            elif age_hours >= 24:
+                state["status"] = "منقضی"
+                limit_events.append(f"{state['side']} منقضی شد")
 
 # Signal lifecycle alerts: activation, stop-loss hit, and each take-profit hit.
 # State is kept per Streamlit session and each event is recorded only once.
@@ -689,6 +751,26 @@ elif st.session_state.trade_alert_history:
 else:
     st.caption("با فعال شدن سیگنال معتبر، اعلان‌های ورود، حد ضرر و حد سود در این بخش ثبت می‌شوند.")
 
+st.markdown("### 🎯 سیگنال‌های لیمیت (Pending Limit)")
+if stale:
+    st.warning("به‌دلیل قدیمی بودن داده، پیشنهادهای لیمیت و پایش آن‌ها متوقف است.")
+else:
+    if limit_events:
+        for message in limit_events:
+            st.info("🔔 " + message)
+    active_limit_states = [v for v in st.session_state.limit_order_states.values() if v.get("status") in ("در انتظار", "فعال‌شده")]
+    if active_limit_states:
+        for item in active_limit_states[-6:]:
+            color = "🟢" if item["side"] == "BUY LIMIT" else "🔴"
+            st.markdown(
+                f"**{color} {item['side']} — {item['status']}** · ناحیه {item['zone']} · قدرت {item['strength']}٪  "
+                f"\nورود: **{money(item['entry'])}** · حدضرر: **{money(item['sl'])}**  "
+                f"\nTP1: **{money(item['tps'][0])}** · TP2: **{money(item['tps'][1])}** · TP3: **{money(item['tps'][2])}**"
+            )
+    else:
+        st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
+    st.caption("پیشنهادها از نزدیک‌ترین حمایت/مقاومت معتبر و ATR ساخته می‌شوند؛ پس از ۲۴ ساعت منقضی می‌شوند. لمس قیمت، فعال‌شدن واقعی سفارش در بروکر را تضمین نمی‌کند.")
+
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
 with level_left:
@@ -772,6 +854,16 @@ for item in resistance_levels:
     figure.add_hline(y=item["price"], line_dash="dot", line_color="#ff6b75", line_width=1.2,
                      annotation_text=f"R {item['price']:.2f}", annotation_position="top right",
                      annotation_font_size=9)
+
+if not stale:
+    for setup in limit_setups:
+        figure.add_hline(
+            y=setup["entry"], line_dash="dash",
+            line_color="#7dd3fc" if setup["side"] == "BUY LIMIT" else "#f0abfc",
+            line_width=1.8,
+            annotation_text=f"{setup['side']} {setup['entry']:.2f}",
+            annotation_position="top left", annotation_font_size=9,
+        )
 
 if not stale and signal["side"] in ("BUY", "SELL"):
     is_buy = signal["side"] == "BUY"
