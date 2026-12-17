@@ -291,11 +291,22 @@ def analyse(frame, scalp=False, current_price=None):
         ])
         stop_atr, target_multiples = 1.5, (1.5, 3, 4.5)
 
-    side, score = (
-        ("BUY", bullish)
-        if bullish >= 3
-        else (("SELL", bearish) if bearish >= 3 else ("WAIT", max(bullish, bearish)))
-    )
+    # Directional confirmation gate:
+    # A BUY requires both bullish EMA structure and price above the fast trend EMA.
+    # A SELL requires both bearish EMA structure and price below the fast trend EMA.
+    if scalp:
+        bullish_trend = last.EMA9 > last.EMA21 and decision_price > last.EMA9
+        bearish_trend = last.EMA9 < last.EMA21 and decision_price < last.EMA9
+    else:
+        bullish_trend = last.EMA20 > last.EMA50 and decision_price > last.EMA20
+        bearish_trend = last.EMA20 < last.EMA50 and decision_price < last.EMA20
+
+    if bullish >= 3 and bullish_trend:
+        side, score = "BUY", bullish
+    elif bearish >= 3 and bearish_trend:
+        side, score = "SELL", bearish
+    else:
+        side, score = "WAIT", 0
 
     entry = decision_price
     atr = max(float(last.ATR), entry * 0.0005)
@@ -319,15 +330,8 @@ def analyse(frame, scalp=False, current_price=None):
         "ema9": float(last.EMA9),
         "ema21": float(last.EMA21),
         "trend": (
-            "صعودی" if (
-                decision_price > (last.EMA9 if scalp else last.EMA20)
-                and (last.EMA9 > last.EMA21 if scalp else last.EMA20 > last.EMA50)
-            ) else (
-                "نزولی" if (
-                    decision_price < (last.EMA9 if scalp else last.EMA20)
-                    and (last.EMA9 < last.EMA21 if scalp else last.EMA20 < last.EMA50)
-                ) else "خنثی/نامشخص"
-            )
+            "صعودی" if bullish_trend
+            else ("نزولی" if bearish_trend else "خنثی/نامشخص")
         ),
     }
 
@@ -736,7 +740,7 @@ st.caption(
 
 left, right = st.columns([1, 2])
 with left:
-    st.markdown('<div class="panel"><b>امتیاز تطابق شرایط</b>', unsafe_allow_html=True)
+    st.markdown('<div class="panel"><b>امتیاز تأیید سیگنال</b>', unsafe_allow_html=True)
     st.progress(signal["confidence"] / 100)
     st.markdown(
         f'<b style="font-size:23px;color:#00d7a4">{signal["confidence"]}%</b><br>'
@@ -761,7 +765,7 @@ with right:
     if stale:
         st.error("داده قدیمی، تأییدنشده یا ناسازگار است؛ سیگنال به WAIT تغییر کرد و تمام سطوح ورود و خروج غیرفعال شدند.")
     elif signal["side"] == "WAIT":
-        st.info("شرایط ورود کامل نیست.")
+        st.info("روند و شروط اندیکاتورها هم‌جهت نیستند؛ فعلاً هیچ سیگنال خرید یا فروشی صادر نمی‌شود.")
     else:
         st.success(
             "داده قابل قبول است؛ اسپرد MetaGold را پیش از معامله بررسی کنید."
