@@ -542,33 +542,107 @@ if stale:
         "trend": "نامشخص — داده نامعتبر",
     }
 
-# Track pending limit ideas in this Streamlit session; no broker order is submitted.
+# Track limit ideas in this Streamlit session; suggestions never submit broker orders.
+# Similar entries on repeated refreshes are merged instead of creating duplicates.
 if "limit_order_states" not in st.session_state:
     st.session_state.limit_order_states = {}
 limit_events = []
 now_limit = datetime.now(timezone.utc)
+limit_states = st.session_state.limit_order_states
+
+# Keep a bounded history so the dashboard does not accumulate stale records forever.
+for old_key, old_state in list(limit_states.items()):
+    try:
+        created = datetime.fromisoformat(old_state["created_at"])
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if (now_limit - created).total_seconds() > 7 * 86400:
+            del limit_states[old_key]
+    except (KeyError, TypeError, ValueError):
+        del limit_states[old_key]
+
 if not stale:
+    atr_now = float(df["ATR"].iloc[-1]) if pd.notna(df["ATR"].iloc[-1]) else price * 0.001
+    duplicate_tolerance = max(0.30, min(1.50, atr_now * 0.20))
     for setup in limit_setups:
-        setup_key = f"{tf}|{setup['side']}|{setup['entry']:.2f}"
-        state = st.session_state.limit_order_states.get(setup_key)
-        if state is None:
-            state = {**setup, "status": "در انتظار", "created_at": now_limit.isoformat()}
-            st.session_state.limit_order_states[setup_key] = state
+        # Ignore weakly confirmed zones; avoid presenting low-quality limit ideas.
+        if int(setup.get("strength", 0)) < 60:
+            continue
+        # One pending/active idea per direction and nearby entry zone.
+        similar = None
+        for candidate in limit_states.values():
+            if (candidate.get("timeframe") == tf
+                    and candidate.get("side") == setup["side"]
+                    and candidate.get("status") in ("در انتظار", "فعال‌شده")
+                    and abs(float(candidate.get("entry", 0)) - float(setup["entry"])) <= duplicate_tolerance):
+                similar = candidate
+                break
+
+        if similar is None:
+            setup_key = f"{tf}|{setup['side']}|{setup['entry']:.2f}|{now_limit.strftime('%Y%m%d%H%M')}"
+            state = {
+                **setup,
+                "timeframe": tf,
+                "status": "در انتظار",
+                "created_at": now_limit.isoformat(),
+                "event_flags": [],
+            }
+            limit_states[setup_key] = state
             limit_events.append(f"{setup['side']} جدید در {money(setup['entry'])}")
-        if state["status"] == "در انتظار":
-            age_hours = (now_limit - datetime.fromisoformat(state["created_at"])).total_seconds() / 3600
-            touched = price <= state["entry"] if state["side"] == "BUY LIMIT" else price >= state["entry"]
-            invalid = price <= state["sl"] if state["side"] == "BUY LIMIT" else price >= state["sl"]
-            if invalid:
-                state["status"] = "باطل‌شده"
-                limit_events.append(f"{state['side']} باطل شد؛ حد ضرر پیش از ورود لمس شد")
-            elif touched:
-                state["status"] = "فعال‌شده"
-                state["filled_at"] = now_limit.isoformat()
-                limit_events.append(f"{state['side']} فعال شد؛ قیمت ورود {money(state['entry'])}")
-            elif age_hours >= 24:
-                state["status"] = "منقضی"
-                limit_events.append(f"{state['side']} منقضی شد")
+        else:
+            # Refresh technical strength/targets without changing the original identity or age.
+            similar["strength"] = max(int(similar.get("strength", 0)), int(setup.get("strength", 0)))
+            similar["last_seen_at"] = now_limit.isoformat()
+
+# Lifecycle monitoring applies to every pending or filled setup, not only today's candidates.
+for state in limit_states.values():
+    status = state.get("status")
+    try:
+        created = datetime.fromisoformat(state["created_at"])
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        continue
+    age_hours = (now_limit - created).total_seconds() / 3600
+    side = state.get("side")
+    if status == "در انتظار":
+        touched = price <= state["entry"] if side == "BUY LIMIT" else price >= state["entry"]
+        invalid = price <= state["sl"] if side == "BUY LIMIT" else price >= state["sl"]
+        if age_hours >= 24:
+            state["status"] = "منقضی"
+            limit_events.append(f"{side} منقضی شد")
+        elif invalid:
+            state["status"] = "باطل‌شده"
+            limit_events.append(f"{side} باطل شد؛ حد ضرر پیش از ورود لمس شد")
+        elif touched:
+            state["status"] = "فعال‌شده"
+            state["filled_at"] = now_limit.isoformat()
+            limit_events.append(f"{side} فعال شد؛ قیمت ورود {money(state['entry'])}")
+    elif status == "فعال‌شده" and not stale:
+        stop_hit = price <= state["sl"] if side == "BUY LIMIT" else price >= state["sl"]
+        target_hits = [i for i, target in enumerate(state.get("tps", []), 1)
+                       if (price >= target if side == "BUY LIMIT" else price <= target)]
+        if stop_hit:
+            state["status"] = "حد ضرر" 
+            state["closed_at"] = now_limit.isoformat()
+            limit_events.append(f"{side} · حد ضرر فعال شد ({money(state['sl'])})")
+        elif len(target_hits) == 3:
+            state["status"] = "تکمیل‌شده"
+            state["closed_at"] = now_limit.isoformat()
+            limit_events.append(f"{side} · هر سه هدف سود محقق شد")
+        elif target_hits:
+            state["hit_tps"] = sorted(set(state.get("hit_tps", []) + target_hits))
+            for target_no in target_hits:
+                flag = f"TP{target_no}"
+                if flag not in state.setdefault("event_flags", []):
+                    state["event_flags"].append(flag)
+                    limit_events.append(f"{side} · هدف TP{target_no} فعال شد")
+
+# Hard cap for session memory while retaining recent completed/cancelled history.
+if len(limit_states) > 60:
+    ordered = sorted(limit_states.items(), key=lambda pair: pair[1].get("created_at", ""))
+    for old_key, _ in ordered[:len(limit_states) - 60]:
+        del limit_states[old_key]
 
 # Signal lifecycle alerts: activation, stop-loss hit, and each take-profit hit.
 # State is kept per Streamlit session and each event is recorded only once.
@@ -808,18 +882,22 @@ else:
     if limit_events:
         for message in limit_events:
             st.info("🔔 " + message)
-    active_limit_states = [v for v in st.session_state.limit_order_states.values() if v.get("status") in ("در انتظار", "فعال‌شده")]
-    if active_limit_states:
-        for item in active_limit_states[-6:]:
+    visible_limit_states = sorted(
+        st.session_state.limit_order_states.values(),
+        key=lambda item: item.get("created_at", ""), reverse=True
+    )[:8]
+    if visible_limit_states:
+        for item in visible_limit_states:
             color = "🟢" if item["side"] == "BUY LIMIT" else "🔴"
+            hit_text = " · اهداف لمس‌شده: " + ", ".join(f"TP{x}" for x in item.get("hit_tps", [])) if item.get("hit_tps") else ""
             st.markdown(
                 f"**{color} {item['side']} — {item['status']}** · ناحیه {item['zone']} · قدرت {item['strength']}٪  "
-                f"\nورود: **{money(item['entry'])}** · حدضرر: **{money(item['sl'])}**  "
+                f"\nورود: **{money(item['entry'])}** · حدضرر: **{money(item['sl'])}**{hit_text}  "
                 f"\nTP1: **{money(item['tps'][0])}** · TP2: **{money(item['tps'][1])}** · TP3: **{money(item['tps'][2])}**"
             )
     else:
         st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
-    st.caption("پیشنهادها از نزدیک‌ترین حمایت/مقاومت معتبر و ATR ساخته می‌شوند؛ پس از ۲۴ ساعت منقضی می‌شوند. لمس قیمت، فعال‌شدن واقعی سفارش در بروکر را تضمین نمی‌کند.")
+    st.caption("سیگنال‌های مشابه ادغام می‌شوند؛ پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. لمس قیمت در این پنل سفارش واقعی در بروکر ایجاد نمی‌کند.")
 
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
