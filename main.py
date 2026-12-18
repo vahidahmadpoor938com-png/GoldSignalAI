@@ -489,7 +489,12 @@ quote_age = (
     if not pd.isna(quote_time)
     else 999999
 )
+if quote_age < 0:
+    quote_age = 999999
+
 candle_age = (datetime.now(timezone.utc) - df.index[-1].to_pydatetime()).total_seconds()
+if candle_age < 0:
+    candle_age = 999999
 age_limits = {
     "M1": 240,
     "M5": 1200,
@@ -605,6 +610,11 @@ for state in limit_states.values():
         continue
     age_hours = (now_limit - created).total_seconds() / 3600
     side = state.get("side")
+    # Never change a pending/active setup using an old or inconsistent quote.
+    # This avoids false fills, expiries and stop/target events during data outages.
+    if stale:
+        continue
+
     if status == "در انتظار":
         touched = price <= state["entry"] if side == "BUY LIMIT" else price >= state["entry"]
         invalid = price <= state["sl"] if side == "BUY LIMIT" else price >= state["sl"]
@@ -618,25 +628,31 @@ for state in limit_states.values():
             state["status"] = "فعال‌شده"
             state["filled_at"] = now_limit.isoformat()
             limit_events.append(f"{side} فعال شد؛ قیمت ورود {money(state['entry'])}")
-    elif status == "فعال‌شده" and not stale:
+    elif status == "فعال‌شده":
         stop_hit = price <= state["sl"] if side == "BUY LIMIT" else price >= state["sl"]
-        target_hits = [i for i, target in enumerate(state.get("tps", []), 1)
-                       if (price >= target if side == "BUY LIMIT" else price <= target)]
+        target_hits = [
+            i for i, target in enumerate(state.get("tps", []), 1)
+            if (price >= target if side == "BUY LIMIT" else price <= target)
+        ]
         if stop_hit:
-            state["status"] = "حد ضرر" 
+            # Conservative handling when a polling interval may have crossed
+            # both a target and stop: record the stop rather than assume a win.
+            state["status"] = "حد ضرر"
             state["closed_at"] = now_limit.isoformat()
             limit_events.append(f"{side} · حد ضرر فعال شد ({money(state['sl'])})")
-        elif len(target_hits) == 3:
-            state["status"] = "تکمیل‌شده"
-            state["closed_at"] = now_limit.isoformat()
-            limit_events.append(f"{side} · هر سه هدف سود محقق شد")
         elif target_hits:
-            state["hit_tps"] = sorted(set(state.get("hit_tps", []) + target_hits))
+            previous_hits = set(state.get("hit_tps", []))
+            all_hits = sorted(previous_hits.union(target_hits))
+            state["hit_tps"] = all_hits
             for target_no in target_hits:
                 flag = f"TP{target_no}"
                 if flag not in state.setdefault("event_flags", []):
                     state["event_flags"].append(flag)
                     limit_events.append(f"{side} · هدف TP{target_no} فعال شد")
+            if len(all_hits) >= len(state.get("tps", [])) and state.get("tps"):
+                state["status"] = "تکمیل‌شده"
+                state["closed_at"] = now_limit.isoformat()
+                limit_events.append(f"{side} · هر سه هدف سود محقق شد")
 
 # Hard cap for session memory while retaining recent completed/cancelled history.
 if len(limit_states) > 60:
@@ -897,7 +913,7 @@ else:
             )
     else:
         st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
-    st.caption("سیگنال‌های مشابه ادغام می‌شوند؛ پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. لمس قیمت در این پنل سفارش واقعی در بروکر ایجاد نمی‌کند.")
+    st.caption("سیگنال‌های مشابه ادغام می‌شوند؛ پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر MarketAPI انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
 
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
