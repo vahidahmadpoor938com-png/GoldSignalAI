@@ -387,13 +387,20 @@ def detect_golden_levels(frame, current_price, max_levels=4):
     return supports, resistances
 
 
+# Conservative spacing settings for limit ideas (price units = USD per ounce).
+LIMIT_RULE_VERSION = 2
+LIMIT_MIN_ENTRY_DISTANCE = 2.0
+LIMIT_MIN_PAIR_SPACING = 5.0
+LIMIT_ENTRY_ATR = 1.25
+LIMIT_PAIR_ATR = 2.5
+
 def build_limit_setups(frame, supports, resistances, current_price):
-    """At most one well-separated, confirmed zone per direction."""
+    """Choose separated limit ideas; these are not broker orders."""
     atr = float(frame["ATR"].iloc[-1])
-    if pd.isna(atr) or atr <= 0:
+    if not pd.notna(atr) or atr <= 0:
         return []
-    min_distance = max(0.75 * atr, 0.50)
-    max_distance = max(3.0 * atr, min_distance)
+    min_distance = max(LIMIT_ENTRY_ATR * atr, LIMIT_MIN_ENTRY_DISTANCE)
+    max_distance = max(4.0 * atr, min_distance)
     setups = []
     for side, levels, direction, zone in (
         ("BUY LIMIT", supports, 1, "حمایت"),
@@ -408,15 +415,20 @@ def build_limit_setups(frame, supports, resistances, current_price):
                 candidates.append((level, distance))
         if not candidates:
             continue
-        # Prefer stronger zones, then the closer zone when strengths tie.
         level, _ = max(candidates, key=lambda x: (x[0]["strength"], -x[1]))
         entry = float(level["price"])
-        risk = max(0.65 * atr, entry * 0.0004)
+        risk = max(1.2 * atr, entry * 0.0004)
         setups.append({
             "side": side, "entry": entry, "sl": entry - direction * risk,
-            "tps": [entry + direction * risk * m for m in (1, 1.5, 2)],
+            "tps": [entry + direction * risk * m for m in (2, 2.5, 3)],
             "zone": zone, "strength": level["strength"],
+            "rule_version": LIMIT_RULE_VERSION,
         })
+    # If both entries are too close, keep the stronger zone only.
+    # A tie is resolved by proximity to current price, not by trade direction.
+    spacing = max(LIMIT_MIN_PAIR_SPACING, LIMIT_PAIR_ATR * atr)
+    if len(setups) == 2 and abs(setups[0]["entry"] - setups[1]["entry"]) < spacing:
+        setups = [max(setups, key=lambda z: (z["strength"], -abs(z["entry"] - current_price)))]
     return setups
 
 
@@ -555,6 +567,12 @@ limit_events = []
 now_limit = datetime.now(timezone.utc)
 limit_states = st.session_state.limit_order_states
 
+# Retire pending suggestions from older rule versions; preserve active tracking.
+for old_state in limit_states.values():
+    if old_state.get("status") == "در انتظار" and old_state.get("rule_version") != LIMIT_RULE_VERSION:
+        old_state["status"] = "جایگزین‌شده"
+        old_state["closed_at"] = now_limit.isoformat()
+
 # Keep a bounded history so the dashboard does not accumulate stale records forever.
 for old_key, old_state in list(limit_states.items()):
     try:
@@ -588,6 +606,12 @@ if not stale and not market_closed:
         # Do not stack pending orders or create a new idea while one is active.
         if any((s.get("timeframe"), s.get("side")) == group
                and s.get("status") in ("در انتظار", "فعال‌شده")
+               for s in limit_states.values()):
+            continue
+        spacing = max(LIMIT_MIN_PAIR_SPACING, LIMIT_PAIR_ATR * atr_now)
+        if any(s.get("timeframe") == tf
+               and s.get("status") in ("در انتظار", "فعال‌شده")
+               and abs(float(s["entry"]) - setup["entry"]) < spacing
                for s in limit_states.values()):
             continue
         setup_key = f"{tf}|{setup['side']}|{now_limit.isoformat()}"
@@ -912,7 +936,7 @@ else:
             )
     else:
         st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
-    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود جدید حداقل ۰٫۷۵ ATR است. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر MarketAPI انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
+    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود از قیمت حداقل ۱٫۲۵ ATR یا ۲ دلار است؛ فاصله دو ورود حداقل ۲٫۵ ATR یا ۵ دلار است (هرکدام بزرگ‌تر باشد). اهداف لیمیت ۲، ۲٫۵ و ۳ برابر ریسک هستند. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر MarketAPI انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
 
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
