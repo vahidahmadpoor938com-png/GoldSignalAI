@@ -388,35 +388,35 @@ def detect_golden_levels(frame, current_price, max_levels=4):
 
 
 def build_limit_setups(frame, supports, resistances, current_price):
-    """Create pending limit ideas from the nearest confirmed support/resistance."""
+    """At most one well-separated, confirmed zone per direction."""
     atr = float(frame["ATR"].iloc[-1])
     if pd.isna(atr) or atr <= 0:
         return []
+    min_distance = max(0.75 * atr, 0.50)
+    max_distance = max(3.0 * atr, min_distance)
     setups = []
-    # BUY LIMIT: only below market, at a nearby support zone.
-    if supports:
-        level = min(supports, key=lambda item: abs(current_price - item["price"]))
+    for side, levels, direction, zone in (
+        ("BUY LIMIT", supports, 1, "حمایت"),
+        ("SELL LIMIT", resistances, -1, "مقاومت"),
+    ):
+        candidates = []
+        for level in levels:
+            entry = float(level["price"])
+            distance = (current_price - entry) * direction
+            if (min_distance <= distance <= max_distance
+                    and int(level.get("strength", 0)) >= 60):
+                candidates.append((level, distance))
+        if not candidates:
+            continue
+        # Prefer stronger zones, then the closer zone when strengths tie.
+        level, _ = max(candidates, key=lambda x: (x[0]["strength"], -x[1]))
         entry = float(level["price"])
-        distance = current_price - entry
-        if 0.10 * atr <= distance <= 2.5 * atr:
-            risk = max(0.65 * atr, entry * 0.0004)
-            setups.append({
-                "side": "BUY LIMIT", "entry": entry, "sl": entry - risk,
-                "tps": [entry + risk, entry + 1.5 * risk, entry + 2 * risk],
-                "zone": "حمایت", "strength": level.get("strength", 0),
-            })
-    # SELL LIMIT: only above market, at a nearby resistance zone.
-    if resistances:
-        level = min(resistances, key=lambda item: abs(item["price"] - current_price))
-        entry = float(level["price"])
-        distance = entry - current_price
-        if 0.10 * atr <= distance <= 2.5 * atr:
-            risk = max(0.65 * atr, entry * 0.0004)
-            setups.append({
-                "side": "SELL LIMIT", "entry": entry, "sl": entry + risk,
-                "tps": [entry - risk, entry - 1.5 * risk, entry - 2 * risk],
-                "zone": "مقاومت", "strength": level.get("strength", 0),
-            })
+        risk = max(0.65 * atr, entry * 0.0004)
+        setups.append({
+            "side": side, "entry": entry, "sl": entry - direction * risk,
+            "tps": [entry + direction * risk * m for m in (1, 1.5, 2)],
+            "zone": zone, "strength": level["strength"],
+        })
     return setups
 
 
@@ -566,38 +566,36 @@ for old_key, old_state in list(limit_states.items()):
     except (KeyError, TypeError, ValueError):
         del limit_states[old_key]
 
-if not stale:
-    atr_now = float(df["ATR"].iloc[-1]) if pd.notna(df["ATR"].iloc[-1]) else price * 0.001
-    duplicate_tolerance = max(0.30, min(1.50, atr_now * 0.20))
-    for setup in limit_setups:
-        # Ignore weakly confirmed zones; avoid presenting low-quality limit ideas.
-        if int(setup.get("strength", 0)) < 60:
-            continue
-        # One pending/active idea per direction and nearby entry zone.
-        similar = None
-        for candidate in limit_states.values():
-            if (candidate.get("timeframe") == tf
-                    and candidate.get("side") == setup["side"]
-                    and candidate.get("status") in ("در انتظار", "فعال‌شده")
-                    and abs(float(candidate.get("entry", 0)) - float(setup["entry"])) <= duplicate_tolerance):
-                similar = candidate
-                break
+# Retain at most one pending idea per side and timeframe. Existing active
+# ideas are tracked separately and are never silently replaced.
+# Clean up duplicates left by older versions of the dashboard.
+seen_pending = set()
+for key, state in sorted(list(limit_states.items()),
+                         key=lambda pair: pair[1].get("created_at", ""), reverse=True):
+    if state.get("status") != "در انتظار":
+        continue
+    group = (state.get("timeframe"), state.get("side"))
+    if group in seen_pending:
+        state["status"] = "جایگزین‌شده"
+        state["closed_at"] = now_limit.isoformat()
+    else:
+        seen_pending.add(group)
 
-        if similar is None:
-            setup_key = f"{tf}|{setup['side']}|{setup['entry']:.2f}|{now_limit.strftime('%Y%m%d%H%M')}"
-            state = {
-                **setup,
-                "timeframe": tf,
-                "status": "در انتظار",
-                "created_at": now_limit.isoformat(),
-                "event_flags": [],
-            }
-            limit_states[setup_key] = state
-            limit_events.append(f"{setup['side']} جدید در {money(setup['entry'])}")
-        else:
-            # Refresh technical strength/targets without changing the original identity or age.
-            similar["strength"] = max(int(similar.get("strength", 0)), int(setup.get("strength", 0)))
-            similar["last_seen_at"] = now_limit.isoformat()
+if not stale and not market_closed:
+    atr_now = float(df["ATR"].iloc[-1])
+    for setup in limit_setups:
+        group = (tf, setup["side"])
+        # Do not stack pending orders or create a new idea while one is active.
+        if any((s.get("timeframe"), s.get("side")) == group
+               and s.get("status") in ("در انتظار", "فعال‌شده")
+               for s in limit_states.values()):
+            continue
+        setup_key = f"{tf}|{setup['side']}|{now_limit.isoformat()}"
+        limit_states[setup_key] = {
+            **setup, "timeframe": tf, "status": "در انتظار",
+            "created_at": now_limit.isoformat(), "event_flags": [],
+        }
+        limit_events.append(f"{setup['side']} جدید در {money(setup['entry'])}")
 
 # Lifecycle monitoring applies to every pending or filled setup, not only today's candidates.
 for state in limit_states.values():
@@ -612,7 +610,7 @@ for state in limit_states.values():
     side = state.get("side")
     # Never change a pending/active setup using an old or inconsistent quote.
     # This avoids false fills, expiries and stop/target events during data outages.
-    if stale:
+    if stale or market_closed:
         continue
 
     if status == "در انتظار":
@@ -899,9 +897,10 @@ else:
         for message in limit_events:
             st.info("🔔 " + message)
     visible_limit_states = sorted(
-        st.session_state.limit_order_states.values(),
+        (item for item in st.session_state.limit_order_states.values()
+         if item.get("timeframe") == tf and item.get("status") in ("در انتظار", "فعال‌شده")),
         key=lambda item: item.get("created_at", ""), reverse=True
-    )[:8]
+    )
     if visible_limit_states:
         for item in visible_limit_states:
             color = "🟢" if item["side"] == "BUY LIMIT" else "🔴"
@@ -913,7 +912,7 @@ else:
             )
     else:
         st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
-    st.caption("سیگنال‌های مشابه ادغام می‌شوند؛ پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر MarketAPI انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
+    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود جدید حداقل ۰٫۷۵ ATR است. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر MarketAPI انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
 
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
