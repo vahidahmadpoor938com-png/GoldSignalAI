@@ -115,7 +115,7 @@ footer { visibility: hidden; }
 """, unsafe_allow_html=True)
 
 
-@st.cache_data(ttl=90, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False)
 def candles_data(tf, minutes, days):
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
@@ -155,7 +155,7 @@ def candles_data(tf, minutes, days):
         raise ValueError("کندل معتبر دریافت نشد.")
     return frame
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=20, show_spinner=False)
 def latest_tick():
     end = datetime.now(timezone.utc)
     ticks = duka.fetch_ticks(instrument=GOLD, start=end-timedelta(minutes=5), end=end, version=1)
@@ -397,7 +397,7 @@ with st.sidebar:
 tf_options = ["۵ دقیقه", "۱۵ دقیقه"] if signal_mode == "اسکالپ" else ["۵ دقیقه", "۱۵ دقیقه", "۱ ساعت", "۴ ساعت", "روزانه"]
 default_tf_index = 0
 st.markdown("### 📊 نمودار و تحلیل اسپات — Dukascopy")
-st.caption("داده مرجع آتی است، نه قیمت لحظه‌ای اسپات MetaGold. تایم‌فریم یک دقیقه در دسترس نیست.")
+st.caption("داده اسپات مرجع Dukascopy است، نه قیمت اجرایی MetaGold. تازه‌سازی هر ۳۰ ثانیه؛ تایم‌فریم یک دقیقه در دسترس نیست.")
 tf_label = st.selectbox(
     "تایم‌فریم نمودار (هم‌زمان برای تمام محاسبات و سیگنال‌ها)",
     tf_options,
@@ -407,7 +407,7 @@ tf_label = st.selectbox(
 st.caption("با تغییر این گزینه، کندل‌ها، اندیکاتورها، سطوح حمایت/مقاومت و سیگنال‌ها همگی از همان تایم‌فریم Dukascopy دوباره محاسبه می‌شوند.")
 
 # Both candles and quote are from the same spot feed.
-st_autorefresh(interval=90_000, key="market_refresh")
+st_autorefresh(interval=30_000, key="market_refresh")
 tf, minutes, days = TFS[tf_label]
 try:
     with st.spinner("دریافت قیمت و کندل اسپات Dukascopy..."):
@@ -885,11 +885,23 @@ if st.session_state.gold_alert_history:
 
 st.markdown("### 📈 نمودار حرفه‌ای XAU/USD")
 st.caption(f"Dukascopy · {tf} · کندل اسپات")
-show_sr = st.checkbox("نمایش حمایت و مقاومت", value=False, key="chart_sr")
-show_trade = st.checkbox("نمایش خطوط سیگنال و لیمیت", value=True, key="chart_trade")
-show_ema = st.checkbox("نمایش میانگین‌های متحرک", value=True, key="chart_ema")
-visible_bars = {"M1": 70, "M5": 70, "M15": 70, "H1": 80, "H4": 80, "D1": 100}[tf]
+show_sr = st.checkbox("نمایش حمایت و مقاومت", value=True, key="chart_sr")
+show_trade = st.checkbox("نمایش خطوط سیگنال و لیمیت", value=False, key="chart_trade")
+show_ema = st.checkbox("نمایش میانگین‌های متحرک", value=False, key="chart_ema")
+visible_bars = {"M1": 70, "M5": 55, "M15": 55, "H1": 60, "H4": 60, "D1": 70}[tf]
 chart_df = df.tail(visible_bars).copy()
+# Update only an existing current candle using a fresh bid from the same feed.
+# Do not invent missing OHLC bars or change the analysis data.
+bar_start = chart_df.index[-1]
+bar_end = bar_start + pd.Timedelta(minutes=minutes)
+if not stale and bar_start <= quote_time < bar_end:
+    last = chart_df.index[-1]
+    chart_df.loc[last, "High"] = max(float(chart_df.loc[last, "High"]), bid)
+    chart_df.loc[last, "Low"] = min(float(chart_df.loc[last, "Low"]), bid)
+    chart_df.loc[last, "Close"] = bid
+st.caption(f"آخرین قیمت مرجع: {money(price)} | زمان دریافت قیمت: {quote_time.strftime('%H:%M:%S')} UTC | تازه‌سازی ۳۰ ثانیه‌ای")
+if stale:
+    st.warning("داده قدیمی یا نامعتبر است؛ قیمت زنده و سیگنال قابل اتکا نیست.")
 figure = go.Figure()
 figure.add_trace(go.Candlestick(
     x=chart_df.index, open=chart_df.Open, high=chart_df.High,
@@ -898,6 +910,9 @@ figure.add_trace(go.Candlestick(
     decreasing=dict(line=dict(color="#ef5350", width=1), fillcolor="#ef5350"),
     whiskerwidth=0.3,
 ))
+if not stale:
+    figure.add_hline(y=bid, line_color="#e5c76b", line_dash="dot", line_width=1,
+                     annotation_text=f"Bid {bid:,.2f}", annotation_position="top right")
 if show_ema:
     periods = (9, 21) if signal_mode == "اسکالپ" else (20, 50)
     for period, color in zip(periods, ("#ffb74d", "#42a5f5")):
@@ -906,7 +921,7 @@ if show_ema:
 if show_sr:
     for levels, color in ((support_levels, "#26a69a"), (resistance_levels, "#ef5350")):
         for item in levels[:2]:
-            figure.add_hline(y=item["price"], line_color=color, line_dash="dot", line_width=1, opacity=0.65)
+            figure.add_hline(y=item["price"], line_color=color, line_dash="dot", line_width=1, opacity=0.55)
 if show_trade and not stale:
     for setup in limit_setups[:2]:
         figure.add_hline(y=setup["entry"], line_color="#ab82ff", line_dash="dot", line_width=1)
@@ -920,8 +935,8 @@ if show_trade and not stale:
         for value, color in [(signal["entry"], "#ffb74d"), (signal["sl"], "#ef5350")]+[(v, "#26a69a") for v in signal["tps"]]:
             figure.add_hline(y=value, line_color=color, line_dash="dash", line_width=1, opacity=0.75)
 figure.update_layout(
-    template="plotly_dark", height=520, margin=dict(l=8, r=55, t=30, b=35),
-    paper_bgcolor="#101820", plot_bgcolor="#101820", showlegend=True,
+    template="plotly_dark", height=480, margin=dict(l=4, r=52, t=12, b=30),
+    paper_bgcolor="#101820", plot_bgcolor="#101820", showlegend=False,
     legend=dict(orientation="h", x=0, y=1.04, font=dict(size=10)),
     xaxis_rangeslider_visible=False, dragmode="pan", hovermode="x unified",
     font=dict(size=11), uirevision=f"gold-{tf}",
@@ -934,7 +949,7 @@ figure.update_yaxes(side="right", showgrid=True, gridcolor="#23303d", zeroline=F
 st.plotly_chart(figure, use_container_width=True, config={
     "responsive": True, "displaylogo": False, "scrollZoom": True,
     "doubleClick": "reset", "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
-st.caption("برای نمودار خلوت‌تر، خطوط حمایت و مقاومت را خاموش نگه دارید. داده‌ها از Dukascopy هستند و ممکن است با MetaGold تفاوت داشته باشند.")
+st.caption("برای نمایش میانگین‌ها یا خطوط سیگنال، گزینه‌های بالای نمودار را فعال کنید. داده‌ها از Dukascopy هستند و ممکن است با MetaGold تفاوت داشته باشند.")
 
 # Keep exact prices in a readable area below the chart instead of overlaying labels.
 if support_levels or resistance_levels:
