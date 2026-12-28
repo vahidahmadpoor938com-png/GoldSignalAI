@@ -16,7 +16,7 @@ st.set_page_config(
 
 # Spot gold from Dukascopy; not the MetaGold broker feed.
 import dukascopy_python as duka
-from dukascopy_python.instruments import INSTRUMENT_FX_METALS_XAU_USD as GOLD
+from dukascopy_python.instruments import I_XAU_USD as GOLD
 TFS = {
     "۵ دقیقه": ("M5", 5, 5),
     "۱۵ دقیقه": ("M15", 15, 15),
