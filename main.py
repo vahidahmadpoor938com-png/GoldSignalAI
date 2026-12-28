@@ -883,165 +883,58 @@ if st.session_state.gold_alert_history:
                 f"قیمت هنگام هشدار: {money(alert['price'])}"
             )
 
-st.markdown("### 📈 نمودار کندلی اسپات طلا — Dukascopy")
-st.markdown("[منبع داده: Dukascopy](https://www.dukascopy.com/)")
-
-# محاسبات اندیکاتورها روی کل داده انجام می‌شود؛ فقط تعداد کندل‌های
-# قابل مشاهده محدود می‌شود تا نمودار در صفحه موبایل خواناتر باشد.
-visible_bars = {"M1": 120, "M5": 100, "M15": 100, "H1": 120, "H4": 120, "D1": 180}[tf]
+st.markdown("### 📈 نمودار حرفه‌ای XAU/USD")
+st.caption(f"Dukascopy · {tf} · کندل اسپات")
+show_sr = st.checkbox("نمایش حمایت و مقاومت", value=False, key="chart_sr")
+show_trade = st.checkbox("نمایش خطوط سیگنال و لیمیت", value=True, key="chart_trade")
+show_ema = st.checkbox("نمایش میانگین‌های متحرک", value=True, key="chart_ema")
+visible_bars = {"M1": 70, "M5": 70, "M15": 70, "H1": 80, "H4": 80, "D1": 100}[tf]
 chart_df = df.tail(visible_bars).copy()
-
 figure = go.Figure()
-
-figure.add_trace(
-    go.Candlestick(
-        x=chart_df.index,
-        open=chart_df.Open,
-        high=chart_df.High,
-        low=chart_df.Low,
-        close=chart_df.Close,
-        name="XAU/USD · Dukascopy",
-        increasing_line_color="#18c997",
-        decreasing_line_color="#ff5b68",
-        increasing_fillcolor="#18c997",
-        decreasing_fillcolor="#ff5b68",
-        whiskerwidth=0.45,
-    )
-)
-
-if signal_mode == "اسکالپ":
-    figure.add_trace(go.Scatter(x=chart_df.index, y=chart_df.EMA9, name="EMA9", line=dict(width=1.8, color="#f4a340")))
-    figure.add_trace(go.Scatter(x=chart_df.index, y=chart_df.EMA21, name="EMA21", line=dict(width=1.8, color="#25c6b3")))
-else:
-    figure.add_trace(go.Scatter(x=chart_df.index, y=chart_df.EMA20, name="EMA20", line=dict(width=1.8, color="#f4a340")))
-    figure.add_trace(go.Scatter(x=chart_df.index, y=chart_df.EMA50, name="EMA50", line=dict(width=1.8, color="#25c6b3")))
-
-# Support/resistance and pending levels are drawn without in-chart text labels.
-# This prevents labels from stacking on top of each other on narrow mobile screens.
-for item in support_levels:
-    figure.add_hline(
-        y=item["price"], line_dash="dot", line_color="#18c997",
-        line_width=1.2, opacity=0.78,
-    )
-for item in resistance_levels:
-    figure.add_hline(
-        y=item["price"], line_dash="dot", line_color="#ff6b75",
-        line_width=1.2, opacity=0.78,
-    )
-
-if not stale:
-    for setup in limit_setups:
-        figure.add_hline(
-            y=setup["entry"], line_dash="dash",
-            line_color="#7dd3fc" if setup["side"] == "BUY LIMIT" else "#f0abfc",
-            line_width=1.8, opacity=0.9,
-        )
-
-if not stale and signal["side"] in ("BUY", "SELL"):
-    is_buy = signal["side"] == "BUY"
-    marker_y = (
-        float(chart_df.Low.iloc[-1]) * 0.9995
-        if is_buy
-        else float(chart_df.High.iloc[-1]) * 1.0005
-    )
-
-    figure.add_trace(
-        go.Scatter(
-            x=[chart_df.index[-1]],
-            y=[marker_y],
-            mode="markers",
-            name="محل سیگنال",
-            marker=dict(
-                symbol="triangle-up" if is_buy else "triangle-down",
-                size=15,
-                color="#18c997" if is_buy else "#ff5b68",
-                line=dict(width=1, color="#ffffff"),
-            ),
-            hovertemplate="محل سیگنال: %{y:.2f}<extra></extra>",
-        )
-    )
-
-    chart_levels = [
-        ("ENTRY", signal["entry"], "#f6c344", "dash"),
-        ("SL", signal["sl"], "#ff5b68", "dash"),
-        ("TP1", signal["tps"][0], "#18c997", "dot"),
-        ("TP2", signal["tps"][1], "#18c997", "dot"),
-        ("TP3", signal["tps"][2], "#18c997", "dot"),
-    ]
-
-    for name, value, color, dash in chart_levels:
-        figure.add_hline(
-            y=value,
-            line_dash=dash,
-            line_color=color,
-            line_width=1.5,
-            opacity=0.95,
-            annotation_text=None,
-        )
-
-else:
-    st.caption("سیگنال فعال نیست یا داده معتبر نیست؛ خطوط معاملاتی سیگنال نمایش داده نمی‌شوند.")
-
+figure.add_trace(go.Candlestick(
+    x=chart_df.index, open=chart_df.Open, high=chart_df.High,
+    low=chart_df.Low, close=chart_df.Close, name="XAU/USD",
+    increasing=dict(line=dict(color="#26a69a", width=1), fillcolor="#26a69a"),
+    decreasing=dict(line=dict(color="#ef5350", width=1), fillcolor="#ef5350"),
+    whiskerwidth=0.3,
+))
+if show_ema:
+    periods = (9, 21) if signal_mode == "اسکالپ" else (20, 50)
+    for period, color in zip(periods, ("#ffb74d", "#42a5f5")):
+        figure.add_trace(go.Scatter(x=chart_df.index, y=chart_df[f"EMA{period}"],
+            mode="lines", name=f"EMA{period}", line=dict(width=1.6, color=color)))
+if show_sr:
+    for levels, color in ((support_levels, "#26a69a"), (resistance_levels, "#ef5350")):
+        for item in levels[:2]:
+            figure.add_hline(y=item["price"], line_color=color, line_dash="dot", line_width=1, opacity=0.65)
+if show_trade and not stale:
+    for setup in limit_setups[:2]:
+        figure.add_hline(y=setup["entry"], line_color="#ab82ff", line_dash="dot", line_width=1)
+    if signal["side"] in ("BUY", "SELL"):
+        buy = signal["side"] == "BUY"
+        figure.add_trace(go.Scatter(x=[chart_df.index[-1]],
+            y=[float(chart_df.Low.iloc[-1]) if buy else float(chart_df.High.iloc[-1])],
+            mode="markers", name="BUY" if buy else "SELL",
+            marker=dict(symbol="triangle-up" if buy else "triangle-down", size=13,
+                        color="#26a69a" if buy else "#ef5350")))
+        for value, color in [(signal["entry"], "#ffb74d"), (signal["sl"], "#ef5350")]+[(v, "#26a69a") for v in signal["tps"]]:
+            figure.add_hline(y=value, line_color=color, line_dash="dash", line_width=1, opacity=0.75)
 figure.update_layout(
-    template="plotly_dark",
-    height=520,
-    autosize=True,
-    margin=dict(l=42, r=12, t=42, b=42),
-    paper_bgcolor="#071321",
-    plot_bgcolor="#071321",
-    xaxis_rangeslider_visible=False,
-    legend=dict(
-        orientation="h",
-        yanchor="bottom",
-        y=1.02,
-        xanchor="left",
-        x=0,
-        font=dict(size=10),
-    ),
-    font=dict(family="Vazirmatn", size=10, color="#dce8f7"),
-    xaxis_title="زمان",
-    yaxis_title="قیمت (دلار/اونس)",
-    hovermode="x unified",
-    dragmode="pan",
+    template="plotly_dark", height=520, margin=dict(l=8, r=55, t=30, b=35),
+    paper_bgcolor="#101820", plot_bgcolor="#101820", showlegend=True,
+    legend=dict(orientation="h", x=0, y=1.04, font=dict(size=10)),
+    xaxis_rangeslider_visible=False, dragmode="pan", hovermode="x unified",
+    font=dict(size=11), uirevision=f"gold-{tf}",
 )
-
-figure.update_xaxes(
-    showgrid=True,
-    gridcolor="#26394c",
-    gridwidth=1,
-    tickfont=dict(size=10),
-    fixedrange=False,
-    rangeslider_visible=False,
-)
-
-figure.update_yaxes(
-    showgrid=True,
-    gridcolor="#26394c",
-    gridwidth=1,
-    tickfont=dict(size=9),
-    nticks=8,
-    side="right",
-    tickformat=",.2f",
-    fixedrange=False,
-    automargin=True,
-)
-
-
-st.plotly_chart(
-    figure,
-    use_container_width=True,
-    config={
-        "responsive": True,
-        "displaylogo": False,
-        "scrollZoom": True,
-        "doubleClick": "reset",
-        "modeBarButtonsToRemove": ["lasso2d", "select2d"],
-    },
-)
-st.caption(
-    f"منبع کندل‌ها: اسپات از Dukascopy · نماد XAUUSD · تایم‌فریم: {tf} · "
-    "سیگنال و سطوح ورود/حدضرر/اهداف از همین داده‌ها محاسبه شده‌اند؛ این نمودار نتیجه بک‌تست نیست."
-)
+figure.update_xaxes(showgrid=True, gridcolor="#23303d", zeroline=False,
+    nticks=6, tickformat="%H:%M" if tf in ("M1", "M5", "M15", "H1") else "%d %b",
+    fixedrange=False)
+figure.update_yaxes(side="right", showgrid=True, gridcolor="#23303d", zeroline=False,
+    tickformat=",.2f", nticks=7, fixedrange=False, automargin=True)
+st.plotly_chart(figure, use_container_width=True, config={
+    "responsive": True, "displaylogo": False, "scrollZoom": True,
+    "doubleClick": "reset", "modeBarButtonsToRemove": ["lasso2d", "select2d"]})
+st.caption("برای نمودار خلوت‌تر، خطوط حمایت و مقاومت را خاموش نگه دارید. داده‌ها از Dukascopy هستند و ممکن است با MetaGold تفاوت داشته باشند.")
 
 # Keep exact prices in a readable area below the chart instead of overlaying labels.
 if support_levels or resistance_levels:
