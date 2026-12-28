@@ -14,16 +14,14 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-API = "https://api.marketapi.app/v1"
-# Shorter intraday windows help keep the newest bars inside the API response.
-# Approximate request sizes: M1=720, M5=576, M15=480, H1=720 bars.
+API = "https://xaus.com/api/v1"
+# XAUS chart uses COMEX gold futures, not broker spot quotes.
 TFS = {
-    "۱ دقیقه": ("M1", 0.5),
-    "۵ دقیقه": ("M5", 2),
-    "۱۵ دقیقه": ("M15", 5),
-    "۱ ساعت": ("H1", 30),
-    "۴ ساعت": ("H4", 92),
-    "روزانه": ("D1", 365),
+    "۵ دقیقه": ("M5", "5d", "5m"),
+    "۱۵ دقیقه": ("M15", "5d", "15m"),
+    "۱ ساعت": ("H1", "3mo", "1h"),
+    "۴ ساعت": ("H4", "3mo", "1h"),
+    "روزانه": ("D1", "1y", "1d"),
 }
 
 # Keep the page direction RTL, but preserve normal layout direction inside
@@ -116,120 +114,38 @@ footer { visibility: hidden; }
 """, unsafe_allow_html=True)
 
 
-def api_key():
-    key = os.getenv("MARKETAPI_KEY", "")
-    try:
-        key = key or st.secrets.get("MARKETAPI_KEY", "")
-    except Exception:
-        pass
-    return key.strip()
-
-
-def request_api(path, params, key):
+@st.cache_data(ttl=90, show_spinner=False)
+def candles_data(tf, range_name, interval):
     response = requests.get(
-        API + path,
-        params=params,
-        timeout=15,
-        headers={
-            "Authorization": f"Bearer {key}",
-            "User-Agent": "GoldSignalAI/2.1",
-        },
+        API + "/chart", params={"symbol": "xau", "range": range_name, "interval": interval},
+        timeout=20, headers={"User-Agent": "GoldSignalAI/3.0"},
     )
     response.raise_for_status()
     obj = response.json()
-    if not isinstance(obj, dict) or obj.get("status") == "error":
-        message = (
-            obj.get("detail", obj.get("message", "پاسخ نامعتبر MarketAPI"))
-            if isinstance(obj, dict)
-            else "پاسخ نامعتبر"
-        )
-        raise ValueError(message)
-    return obj
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def quote_data(key):
-    obj = request_api("/prices/latest", {"symbols": "XAUUSD"}, key)
-    rows = obj.get("data") or []
+    if obj.get("interval") != interval:
+        raise ValueError("تایم‌فریم پاسخ XAUS با درخواست یکسان نیست.")
+    rows = obj.get("points") or []
     if not rows:
-        raise ValueError("قیمت زنده XAUUSD در پاسخ وجود ندارد.")
-
-    quote = rows[0]
-    bid_raw = quote.get("bid")
-    ask_raw = quote.get("ask")
-    last_raw = quote.get("last")
-
-    bid = float(bid_raw) if bid_raw not in (None, "") else None
-    ask = float(ask_raw) if ask_raw not in (None, "") else None
-    last = float(last_raw) if last_raw not in (None, "") else None
-
-    price = last
-    if price is None and bid is not None and ask is not None:
-        price = (bid + ask) / 2
-    if price is None:
-        price = bid if bid is not None else ask
-    if price is None:
-        raise ValueError("قیمت معتبر دریافت نشد.")
-
-    return {
-        "price": price,
-        "bid": bid,
-        "ask": ask,
-        "time": quote.get("time"),
-        "status": str(quote.get("status", "UNKNOWN")).upper(),
-    }
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def candles_data(key, tf, days):
-    end = datetime.now(timezone.utc)
-    start = end - timedelta(days=days)
-    params = {
-        "symbol": "XAUUSD",
-        "timeframe": tf,
-        "from": start.isoformat(timespec="seconds").replace("+00:00", "Z"),
-        "to": end.isoformat(timespec="seconds").replace("+00:00", "Z"),
-    }
-    obj = request_api("/bars", params, key)
-    rows = obj.get("data") or obj.get("bars") or obj.get("results") or []
-    if isinstance(rows, dict):
-        rows = rows.get("bars") or rows.get("data") or []
-    if not rows:
-        raise ValueError(
-            "کندل‌ها دریافت نشدند؛ دسترسی read:ohlcv و نماد XAUUSD را بررسی کنید."
-        )
-
+        raise ValueError("داده کندل از XAUS دریافت نشد.")
     frame = pd.DataFrame(rows)
-    names = {
-        "time": ("time", "t", "timestamp", "datetime"),
-        "Open": ("open", "o"),
-        "High": ("high", "h"),
-        "Low": ("low", "l"),
-        "Close": ("close", "c"),
-    }
-    for destination, candidates in names.items():
-        source = next((name for name in candidates if name in frame.columns), None)
-        if source is None:
-            raise ValueError(
-                "ساختار کندل ناشناخته است: " + ", ".join(map(str, frame.columns))
-            )
-        frame[destination] = frame[source]
-
-    if pd.api.types.is_numeric_dtype(frame["time"]):
-        unit = "ms" if float(frame["time"].dropna().iloc[-1]) > 1e11 else "s"
-        frame["time"] = pd.to_datetime(frame["time"], unit=unit, utc=True)
-    else:
-        frame["time"] = pd.to_datetime(frame["time"], utc=True)
-
-    for column in ("Open", "High", "Low", "Close"):
-        frame[column] = pd.to_numeric(frame[column], errors="coerce")
-
-    return (
-        frame.dropna(subset=["time", "Open", "High", "Low", "Close"])
-        .sort_values("time")
-        .drop_duplicates("time")
-        .set_index("time")[["Open", "High", "Low", "Close"]]
-    )
+    required = {"t", "o", "h", "l", "c"}
+    if not required.issubset(frame.columns):
+        raise ValueError("ساختار کندل XAUS نامعتبر است.")
+    frame["time"] = pd.to_datetime(frame["t"], unit="s", utc=True, errors="coerce")
+    frame = frame.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close"})
+    cols = ["Open", "High", "Low", "Close"]
+    for col in cols:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame = (frame.dropna(subset=["time"] + cols).sort_values("time")
+             .drop_duplicates("time").set_index("time")[cols])
+    frame = frame[(frame[cols] > 0).all(axis=1)]
+    frame = frame[(frame.High >= frame[["Open", "Close", "Low"]].max(axis=1)) &
+                  (frame.Low <= frame[["Open", "Close", "High"]].min(axis=1))]
+    if tf == "H4":
+        frame = frame.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    if frame.empty:
+        raise ValueError("کندل معتبر دریافت نشد.")
+    return frame, obj.get("data_state") or {}
 
 
 def analyse(frame, scalp=False, current_price=None):
@@ -439,14 +355,14 @@ def money(value):
 st.markdown(
     '<div class="hero"><b style="font-size:21px">سیگنال هوشمند '
     '<span class="gold">طلا</span></b><br>'
-    '<span class="muted">سامانه تحلیل تکنیکال XAU/USD · MarketAPI</span></div>',
+    '<span class="muted">سامانه تحلیل تکنیکال XAU/USD · XAUS</span></div>',
     unsafe_allow_html=True,
 )
 
 with st.sidebar:
     st.markdown("## تنظیمات")
     signal_mode = st.selectbox("سبک سیگنال", ["معمولی", "اسکالپ"], index=0)
-    st.caption("منبع اصلی قیمت، کندل، اندیکاتورها و سیگنال‌ها: MarketAPI")
+    st.caption("منبع نمودار: قرارداد آتی COMEX از XAUS؛ نه قیمت اجرایی بروکر")
     alerts_enabled = st.toggle("اعلان رسیدن به اعداد طلایی", value=True)
     alert_tolerance = st.number_input(
         "فاصله هشدار (دلار)", min_value=0.10, max_value=5.00,
@@ -456,74 +372,45 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
 
-tf_options = ["۱ دقیقه", "۵ دقیقه", "۱۵ دقیقه"] if signal_mode == "اسکالپ" else ["۵ دقیقه", "۱۵ دقیقه", "۱ ساعت", "۴ ساعت", "روزانه"]
-default_tf_index = 1 if signal_mode == "اسکالپ" else 0
-st.markdown("### 📊 نمودار و تحلیل اصلی MarketAPI")
+tf_options = ["۵ دقیقه", "۱۵ دقیقه"] if signal_mode == "اسکالپ" else ["۵ دقیقه", "۱۵ دقیقه", "۱ ساعت", "۴ ساعت", "روزانه"]
+default_tf_index = 0
+st.markdown("### 📊 نمودار و تحلیل آتی COMEX — XAUS")
+st.caption("داده مرجع آتی است، نه قیمت لحظه‌ای اسپات MetaGold. تایم‌فریم یک دقیقه در دسترس نیست.")
 tf_label = st.selectbox(
     "تایم‌فریم نمودار (هم‌زمان برای تمام محاسبات و سیگنال‌ها)",
     tf_options,
     index=default_tf_index,
-    key="marketapi_main_timeframe",
+    key="xaus_main_timeframe",
 )
-st.caption("با تغییر این گزینه، کندل‌ها، اندیکاتورها، سطوح حمایت/مقاومت و سیگنال‌ها همگی از همان تایم‌فریم MarketAPI دوباره محاسبه می‌شوند.")
+st.caption("با تغییر این گزینه، کندل‌ها، اندیکاتورها، سطوح حمایت/مقاومت و سیگنال‌ها همگی از همان تایم‌فریم XAUS دوباره محاسبه می‌شوند.")
 
-# Refresh UI every 60 seconds; quote and candle requests use their own cache TTL.
-st_autorefresh(interval=60_000, key="market_refresh")
-key = api_key()
-
-if not key:
-    st.warning(
-        "کلید API هنوز تنظیم نشده است. کلید را در Streamlit Secrets "
-        "با نام MARKETAPI_KEY ذخیره کنید."
-    )
-    st.markdown("[ورود به MarketAPI و ساخت کلید رایگان](https://app.marketapi.app/)")
-    st.stop()
-
-tf, days = TFS[tf_label]
+# XAUS chart is COMEX futures, not a tradable spot quote. Use the same
+# series for both the reference price and indicators; no fabricated bid/ask.
+st_autorefresh(interval=90_000, key="market_refresh")
+tf, range_name, interval = TFS[tf_label]
 try:
-    with st.spinner("دریافت قیمت و کندل‌های طلا..."):
-        quote = quote_data(key)
-        raw = candles_data(key, tf, days)
+    with st.spinner("دریافت کندل‌های طلا از XAUS..."):
+        raw, data_state = candles_data(tf, range_name, interval)
         if len(raw) < 55:
             raise ValueError("برای تحلیل، حداقل ۵۵ کندل لازم است.")
-        df, signal = analyse(raw, scalp=(signal_mode == "اسکالپ"), current_price=quote["price"])
+        price = float(raw.Close.iloc[-1])
+        df, signal = analyse(raw, scalp=(signal_mode == "اسکالپ"), current_price=price)
 except Exception as error:
-    st.error(f"خطا در دریافت داده MarketAPI: {error}")
-    st.info(
-        "در صورت خطای دسترسی، مجوزهای read:latest و read:ohlcv "
-        "و نماد XAUUSD را در تنظیمات API بررسی کنید."
-    )
+    st.error(f"خطا در دریافت داده XAUS: {error}")
+    st.info("اتصال اینترنت و در دسترس بودن سرویس XAUS را بررسی کنید. سپس تازه‌سازی دستی را بزنید.")
     st.stop()
 
-quote_time = pd.to_datetime(quote["time"], utc=True, errors="coerce")
-quote_age = (
-    (datetime.now(timezone.utc) - quote_time.to_pydatetime()).total_seconds()
-    if not pd.isna(quote_time)
-    else 999999
-)
-if quote_age < 0:
-    quote_age = 999999
-
-candle_age = (datetime.now(timezone.utc) - df.index[-1].to_pydatetime()).total_seconds()
-if candle_age < 0:
-    candle_age = 999999
-age_limits = {
-    "M1": 240,
-    "M5": 1200,
-    "M15": 3600,
-    "H1": 21600,
-    "H4": 64800,
-    "D1": 172800,
-}
-market_closed = quote["status"] == "MARKET_CLOSED"
-stale = (
-    quote["status"] not in ("LIVE", "MARKET_CLOSED")
-    or quote_age > 600
-    or candle_age > (
-        max(age_limits[tf], 72 * 3600) if market_closed else age_limits[tf]
-    )
-)
-
+# Chart timestamps denote bar starts, not live quote times. Allow one bar
+# duration plus a small grace period; unknown/stale feed states fail closed.
+quote_time = df.index[-1]
+quote_age = (datetime.now(timezone.utc) - quote_time.to_pydatetime()).total_seconds()
+candle_age = quote_age
+age_limits = {"M5": 900, "M15": 2100, "H1": 5400, "H4": 18000, "D1": 100800}
+feed_status = str(data_state.get("status", "unknown")).lower()
+market_closed = feed_status in ("closed", "market_closed")
+stale = feed_status != "fresh" or quote_age < 0 or quote_age > age_limits[tf]
+quote = {"price": price, "bid": None, "ask": None, "time": quote_time.isoformat(),
+         "status": feed_status.upper()}
 price = quote["price"]
 support_levels, resistance_levels = detect_golden_levels(df, price)
 limit_setups = build_limit_setups(df, support_levels, resistance_levels, price)
@@ -832,18 +719,18 @@ for alert in new_alerts:
 # Quote values are deliberately split into independent cards. This avoids
 # bid/ask digits colliding in RTL layouts and makes each value readable on phones.
 price_col, bid_col, ask_col, status_col = st.columns(4)
-price_col.metric("قیمت MarketAPI", money(price))
-bid_col.metric("قیمت Bid", money(quote["bid"]))
-ask_col.metric("قیمت Ask", money(quote["ask"]))
+price_col.metric("قیمت XAUS", money(price))
+bid_col.metric("Bid (ناموجود)", money(quote["bid"]))
+ask_col.metric("Ask (ناموجود)", money(quote["ask"]))
 status_col.metric(
     "وضعیت",
-    "بازار بسته" if market_closed else ("زنده" if not stale else "قدیمی/نامعتبر"),
+    "بازار بسته" if market_closed else ("تازه (مرجع)" if not stale else "قدیمی/نامعتبر"),
 )
 
 st.caption(
-    f"وضعیت خام MarketAPI: {quote['status']} · حد مجاز اختلاف: {gap_limit:.2f}% · "
+    f"وضعیت خام XAUS: {quote['status']} · حد مجاز اختلاف: {gap_limit:.2f}% · "
     f"زمان قیمت: {quote['time'] or 'نامشخص'} UTC · "
-    f"سن قیمت: {int(quote_age) if quote_age < 999999 else 'نامشخص'} ثانیه · "
+    f"سن شروع آخرین کندل: {int(quote_age) if quote_age < 999999 else 'نامشخص'} ثانیه · "
     f"آخرین کندل: {df.index[-1].strftime('%Y-%m-%d %H:%M UTC')} · "
     f"اختلاف قیمت و کندل: {gap:.2f}%"
 )
@@ -877,8 +764,8 @@ with right:
     elif signal["side"] == "WAIT":
         st.info("شرایط ورود کامل نیست.")
     else:
-        st.success(
-            "داده قابل قبول است؛ اسپرد MetaGold را پیش از معامله بررسی کنید."
+        st.info(
+            "داده آتی مرجع است؛ قیمت و اسپرد MetaGold ممکن است متفاوت باشد."
         )
 
     level_columns = st.columns(5)
@@ -936,7 +823,7 @@ else:
             )
     else:
         st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
-    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود از قیمت حداقل ۱٫۲۵ ATR یا ۲ دلار است؛ فاصله دو ورود حداقل ۲٫۵ ATR یا ۵ دلار است (هرکدام بزرگ‌تر باشد). اهداف لیمیت ۲، ۲٫۵ و ۳ برابر ریسک هستند. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر MarketAPI انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
+    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود از قیمت حداقل ۱٫۲۵ ATR یا ۲ دلار است؛ فاصله دو ورود حداقل ۲٫۵ ATR یا ۵ دلار است (هرکدام بزرگ‌تر باشد). اهداف لیمیت ۲، ۲٫۵ و ۳ برابر ریسک هستند. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر XAUS انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
 
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
@@ -980,7 +867,8 @@ if st.session_state.gold_alert_history:
                 f"قیمت هنگام هشدار: {money(alert['price'])}"
             )
 
-st.markdown("### 📈 نمودار کندلی اصلی XAU/USD — MarketAPI")
+st.markdown("### 📈 نمودار کندلی آتی طلا — XAUS")
+st.markdown("[منبع داده: XAUS](https://xaus.com/api/)")
 
 # محاسبات اندیکاتورها روی کل داده انجام می‌شود؛ فقط تعداد کندل‌های
 # قابل مشاهده محدود می‌شود تا نمودار در صفحه موبایل خواناتر باشد.
@@ -996,7 +884,7 @@ figure.add_trace(
         high=chart_df.High,
         low=chart_df.Low,
         close=chart_df.Close,
-        name="XAU/USD · MarketAPI",
+        name="XAU/USD · XAUS",
         increasing_line_color="#18c997",
         decreasing_line_color="#ff5b68",
         increasing_fillcolor="#18c997",
@@ -1135,7 +1023,7 @@ st.plotly_chart(
     },
 )
 st.caption(
-    f"منبع مستقیم تمام کندل‌های این نمودار: MarketAPI · نماد XAUUSD · تایم‌فریم: {tf} · "
+    f"منبع کندل‌ها: آتی COMEX از XAUS · نماد XAUUSD · تایم‌فریم: {tf} · "
     "سیگنال و سطوح ورود/حدضرر/اهداف از همین داده‌ها محاسبه شده‌اند؛ این نمودار نتیجه بک‌تست نیست."
 )
 
@@ -1162,7 +1050,7 @@ if not stale and signal["side"] in ("BUY", "SELL"):
 st.markdown(
     '<div class="panel"><b>مدیریت ریسک</b><br>'
     '<span class="muted">این سامانه فقط تحلیل می‌کند و سفارش ثبت نمی‌کند. '
-    'قیمت MarketAPI ممکن است با قیمت اجرایی MetaGold متفاوت باشد. '
+    'قیمت XAUS ممکن است با قیمت اجرایی MetaGold متفاوت باشد. '
     'حدضرر و اهداف بر پایه ATR هستند و تضمین سود نیستند. '
     'ابتدا روی حساب دمو آزمایش کنید.</span></div>',
     unsafe_allow_html=True,
