@@ -14,14 +14,15 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-API = "https://xaus.com/api/v1"
-# XAUS chart uses COMEX gold futures, not broker spot quotes.
+# Spot gold from Dukascopy; not the MetaGold broker feed.
+import dukascopy_python as duka
+from dukascopy_python.instruments import INSTRUMENT_FX_METALS_XAU_USD as GOLD
 TFS = {
-    "۵ دقیقه": ("M5", "5d", "5m"),
-    "۱۵ دقیقه": ("M15", "5d", "15m"),
-    "۱ ساعت": ("H1", "3mo", "1h"),
-    "۴ ساعت": ("H4", "3mo", "1h"),
-    "روزانه": ("D1", "1y", "1d"),
+    "۵ دقیقه": ("M5", 5, 5),
+    "۱۵ دقیقه": ("M15", 15, 15),
+    "۱ ساعت": ("H1", 60, 35),
+    "۴ ساعت": ("H4", 240, 90),
+    "روزانه": ("D1", 1440, 400),
 }
 
 # Keep the page direction RTL, but preserve normal layout direction inside
@@ -115,24 +116,31 @@ footer { visibility: hidden; }
 
 
 @st.cache_data(ttl=90, show_spinner=False)
-def candles_data(tf, range_name, interval):
-    response = requests.get(
-        API + "/chart", params={"symbol": "xau", "range": range_name, "interval": interval},
-        timeout=20, headers={"User-Agent": "GoldSignalAI/3.0"},
-    )
-    response.raise_for_status()
-    obj = response.json()
-    if obj.get("interval") != interval:
-        raise ValueError("تایم‌فریم پاسخ XAUS با درخواست یکسان نیست.")
-    rows = obj.get("points") or []
+def candles_data(tf, minutes, days):
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    # Use hourly data to construct H4; other intervals use their native bars.
+    if tf == "D1":
+        interval, unit = 1, duka.TimeUnit.DAY
+    elif tf in ("H1", "H4"):
+        interval, unit = 1, duka.TimeUnit.HOUR
+    else:
+        interval, unit = minutes, duka.TimeUnit.MINUTE
+    bars = duka.fetch_candles(instrument=GOLD, interval=interval, time_unit=unit,
+        offer_side=duka.OfferSide.BID, start=start, end=end, version=1)
+    rows = []
+    for bar in bars:
+        rows.append({"time": bar.timestamp, "Open": bar.open, "High": bar.high,
+                     "Low": bar.low, "Close": bar.close})
     if not rows:
-        raise ValueError("داده کندل از XAUS دریافت نشد.")
+        raise ValueError("کندل از Dukascopy دریافت نشد.")
     frame = pd.DataFrame(rows)
-    required = {"t", "o", "h", "l", "c"}
-    if not required.issubset(frame.columns):
-        raise ValueError("ساختار کندل XAUS نامعتبر است.")
-    frame["time"] = pd.to_datetime(frame["t"], unit="s", utc=True, errors="coerce")
-    frame = frame.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close"})
+    # Library timestamps may be datetime or Unix milliseconds.
+    if pd.api.types.is_numeric_dtype(frame["time"]):
+        unit = "ms" if frame["time"].abs().max() > 1e11 else "s"
+        frame["time"] = pd.to_datetime(frame["time"], unit=unit, utc=True, errors="coerce")
+    else:
+        frame["time"] = pd.to_datetime(frame["time"], utc=True, errors="coerce")
     cols = ["Open", "High", "Low", "Close"]
     for col in cols:
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
@@ -142,10 +150,24 @@ def candles_data(tf, range_name, interval):
     frame = frame[(frame.High >= frame[["Open", "Close", "Low"]].max(axis=1)) &
                   (frame.Low <= frame[["Open", "Close", "High"]].min(axis=1))]
     if tf == "H4":
-        frame = frame.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+        frame = frame.resample("4h").agg({"Open":"first", "High":"max", "Low":"min", "Close":"last"}).dropna()
     if frame.empty:
         raise ValueError("کندل معتبر دریافت نشد.")
-    return frame, obj.get("data_state") or {}
+    return frame
+
+@st.cache_data(ttl=60, show_spinner=False)
+def latest_tick():
+    end = datetime.now(timezone.utc)
+    ticks = duka.fetch_ticks(instrument=GOLD, start=end-timedelta(minutes=5), end=end, version=1)
+    latest = None
+    for tick in ticks:
+        stamp = pd.to_datetime(tick.timestamp, unit="ms", utc=True) if isinstance(tick.timestamp, (int, float)) and tick.timestamp > 1e11 else pd.to_datetime(tick.timestamp, utc=True, unit="s") if isinstance(tick.timestamp, (int, float)) else pd.to_datetime(tick.timestamp, utc=True)
+        bid, ask = float(tick.bid), float(tick.ask)
+        if pd.notna(stamp) and 0 < bid <= ask and (latest is None or stamp > latest[0]):
+            latest = (stamp, bid, ask)
+    if latest is None:
+        raise ValueError("قیمت تازه اسپات دریافت نشد؛ بازار یا منبع را بررسی کنید.")
+    return latest
 
 
 def analyse(frame, scalp=False, current_price=None):
@@ -355,14 +377,14 @@ def money(value):
 st.markdown(
     '<div class="hero"><b style="font-size:21px">سیگنال هوشمند '
     '<span class="gold">طلا</span></b><br>'
-    '<span class="muted">سامانه تحلیل تکنیکال XAU/USD · XAUS</span></div>',
+    '<span class="muted">سامانه تحلیل تکنیکال XAU/USD · Dukascopy</span></div>',
     unsafe_allow_html=True,
 )
 
 with st.sidebar:
     st.markdown("## تنظیمات")
     signal_mode = st.selectbox("سبک سیگنال", ["معمولی", "اسکالپ"], index=0)
-    st.caption("منبع نمودار: قرارداد آتی COMEX از XAUS؛ نه قیمت اجرایی بروکر")
+    st.caption("منبع نمودار: قرارداد اسپات از Dukascopy؛ نه قیمت اجرایی بروکر")
     alerts_enabled = st.toggle("اعلان رسیدن به اعداد طلایی", value=True)
     alert_tolerance = st.number_input(
         "فاصله هشدار (دلار)", min_value=0.10, max_value=5.00,
@@ -374,43 +396,37 @@ with st.sidebar:
 
 tf_options = ["۵ دقیقه", "۱۵ دقیقه"] if signal_mode == "اسکالپ" else ["۵ دقیقه", "۱۵ دقیقه", "۱ ساعت", "۴ ساعت", "روزانه"]
 default_tf_index = 0
-st.markdown("### 📊 نمودار و تحلیل آتی COMEX — XAUS")
+st.markdown("### 📊 نمودار و تحلیل اسپات — Dukascopy")
 st.caption("داده مرجع آتی است، نه قیمت لحظه‌ای اسپات MetaGold. تایم‌فریم یک دقیقه در دسترس نیست.")
 tf_label = st.selectbox(
     "تایم‌فریم نمودار (هم‌زمان برای تمام محاسبات و سیگنال‌ها)",
     tf_options,
     index=default_tf_index,
-    key="xaus_main_timeframe",
+    key="dukascopy_main_timeframe",
 )
-st.caption("با تغییر این گزینه، کندل‌ها، اندیکاتورها، سطوح حمایت/مقاومت و سیگنال‌ها همگی از همان تایم‌فریم XAUS دوباره محاسبه می‌شوند.")
+st.caption("با تغییر این گزینه، کندل‌ها، اندیکاتورها، سطوح حمایت/مقاومت و سیگنال‌ها همگی از همان تایم‌فریم Dukascopy دوباره محاسبه می‌شوند.")
 
-# XAUS chart is COMEX futures, not a tradable spot quote. Use the same
-# series for both the reference price and indicators; no fabricated bid/ask.
+# Both candles and quote are from the same spot feed.
 st_autorefresh(interval=90_000, key="market_refresh")
-tf, range_name, interval = TFS[tf_label]
+tf, minutes, days = TFS[tf_label]
 try:
-    with st.spinner("دریافت کندل‌های طلا از XAUS..."):
-        raw, data_state = candles_data(tf, range_name, interval)
+    with st.spinner("دریافت قیمت و کندل اسپات Dukascopy..."):
+        raw = candles_data(tf, minutes, days)
         if len(raw) < 55:
             raise ValueError("برای تحلیل، حداقل ۵۵ کندل لازم است.")
-        price = float(raw.Close.iloc[-1])
+        quote_time, bid, ask = latest_tick()
+        price = (bid + ask) / 2
         df, signal = analyse(raw, scalp=(signal_mode == "اسکالپ"), current_price=price)
 except Exception as error:
-    st.error(f"خطا در دریافت داده XAUS: {error}")
-    st.info("اتصال اینترنت و در دسترس بودن سرویس XAUS را بررسی کنید. سپس تازه‌سازی دستی را بزنید.")
+    st.error(f"خطا در دریافت داده Dukascopy: {error}")
+    st.info("اتصال منبع و نصب بسته dukascopy-python را بررسی کنید. سپس تازه‌سازی دستی را بزنید.")
     st.stop()
-
-# Chart timestamps denote bar starts, not live quote times. Allow one bar
-# duration plus a small grace period; unknown/stale feed states fail closed.
-quote_time = df.index[-1]
 quote_age = (datetime.now(timezone.utc) - quote_time.to_pydatetime()).total_seconds()
-candle_age = quote_age
-age_limits = {"M5": 900, "M15": 2100, "H1": 5400, "H4": 18000, "D1": 100800}
-feed_status = str(data_state.get("status", "unknown")).lower()
-market_closed = feed_status in ("closed", "market_closed")
-stale = feed_status != "fresh" or quote_age < 0 or quote_age > age_limits[tf]
-quote = {"price": price, "bid": None, "ask": None, "time": quote_time.isoformat(),
-         "status": feed_status.upper()}
+candle_age = (datetime.now(timezone.utc) - df.index[-1].to_pydatetime()).total_seconds()
+market_closed = False
+stale = (quote_age < 0 or quote_age > 180 or candle_age < 0 or candle_age > minutes*60 + 300)
+quote = {"price": price, "bid": bid, "ask": ask, "time": quote_time.isoformat(),
+         "status": "STALE" if stale else "LIVE"}
 price = quote["price"]
 support_levels, resistance_levels = detect_golden_levels(df, price)
 limit_setups = build_limit_setups(df, support_levels, resistance_levels, price)
@@ -719,16 +735,16 @@ for alert in new_alerts:
 # Quote values are deliberately split into independent cards. This avoids
 # bid/ask digits colliding in RTL layouts and makes each value readable on phones.
 price_col, bid_col, ask_col, status_col = st.columns(4)
-price_col.metric("قیمت XAUS", money(price))
-bid_col.metric("Bid (ناموجود)", money(quote["bid"]))
-ask_col.metric("Ask (ناموجود)", money(quote["ask"]))
+price_col.metric("قیمت Dukascopy", money(price))
+bid_col.metric("Bid", money(quote["bid"]))
+ask_col.metric("Ask", money(quote["ask"]))
 status_col.metric(
     "وضعیت",
     "بازار بسته" if market_closed else ("تازه (مرجع)" if not stale else "قدیمی/نامعتبر"),
 )
 
 st.caption(
-    f"وضعیت خام XAUS: {quote['status']} · حد مجاز اختلاف: {gap_limit:.2f}% · "
+    f"وضعیت خام Dukascopy: {quote['status']} · حد مجاز اختلاف: {gap_limit:.2f}% · "
     f"زمان قیمت: {quote['time'] or 'نامشخص'} UTC · "
     f"سن شروع آخرین کندل: {int(quote_age) if quote_age < 999999 else 'نامشخص'} ثانیه · "
     f"آخرین کندل: {df.index[-1].strftime('%Y-%m-%d %H:%M UTC')} · "
@@ -823,7 +839,7 @@ else:
             )
     else:
         st.caption("در فاصله مناسب قیمت، سطح معتبر برای سفارش لیمیت پیدا نشد.")
-    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود از قیمت حداقل ۱٫۲۵ ATR یا ۲ دلار است؛ فاصله دو ورود حداقل ۲٫۵ ATR یا ۵ دلار است (هرکدام بزرگ‌تر باشد). اهداف لیمیت ۲، ۲٫۵ و ۳ برابر ریسک هستند. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر XAUS انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
+    st.caption("برای هر جهت و تایم‌فریم فقط یک پیشنهاد در انتظار نگهداری می‌شود؛ فاصله ورود از قیمت حداقل ۱٫۲۵ ATR یا ۲ دلار است؛ فاصله دو ورود حداقل ۲٫۵ ATR یا ۵ دلار است (هرکدام بزرگ‌تر باشد). اهداف لیمیت ۲، ۲٫۵ و ۳ برابر ریسک هستند. پیشنهادها پس از ۲۴ ساعت منقضی می‌شوند. پایش فقط با داده معتبر Dukascopy انجام می‌شود. فعال‌شدن یعنی قیمت به سطح ورود رسیده است؛ سفارش واقعی در بروکر ثبت نمی‌شود.")
 
 st.markdown("### اعداد طلایی حمایت و مقاومت")
 level_left, level_right = st.columns(2)
@@ -867,8 +883,8 @@ if st.session_state.gold_alert_history:
                 f"قیمت هنگام هشدار: {money(alert['price'])}"
             )
 
-st.markdown("### 📈 نمودار کندلی آتی طلا — XAUS")
-st.markdown("[منبع داده: XAUS](https://xaus.com/api/)")
+st.markdown("### 📈 نمودار کندلی اسپات طلا — Dukascopy")
+st.markdown("[منبع داده: Dukascopy](https://www.dukascopy.com/)")
 
 # محاسبات اندیکاتورها روی کل داده انجام می‌شود؛ فقط تعداد کندل‌های
 # قابل مشاهده محدود می‌شود تا نمودار در صفحه موبایل خواناتر باشد.
@@ -884,7 +900,7 @@ figure.add_trace(
         high=chart_df.High,
         low=chart_df.Low,
         close=chart_df.Close,
-        name="XAU/USD · XAUS",
+        name="XAU/USD · Dukascopy",
         increasing_line_color="#18c997",
         decreasing_line_color="#ff5b68",
         increasing_fillcolor="#18c997",
@@ -1023,7 +1039,7 @@ st.plotly_chart(
     },
 )
 st.caption(
-    f"منبع کندل‌ها: آتی COMEX از XAUS · نماد XAUUSD · تایم‌فریم: {tf} · "
+    f"منبع کندل‌ها: اسپات از Dukascopy · نماد XAUUSD · تایم‌فریم: {tf} · "
     "سیگنال و سطوح ورود/حدضرر/اهداف از همین داده‌ها محاسبه شده‌اند؛ این نمودار نتیجه بک‌تست نیست."
 )
 
@@ -1050,7 +1066,7 @@ if not stale and signal["side"] in ("BUY", "SELL"):
 st.markdown(
     '<div class="panel"><b>مدیریت ریسک</b><br>'
     '<span class="muted">این سامانه فقط تحلیل می‌کند و سفارش ثبت نمی‌کند. '
-    'قیمت XAUS ممکن است با قیمت اجرایی MetaGold متفاوت باشد. '
+    'قیمت Dukascopy ممکن است با قیمت اجرایی MetaGold متفاوت باشد. '
     'حدضرر و اهداف بر پایه ATR هستند و تضمین سود نیستند. '
     'ابتدا روی حساب دمو آزمایش کنید.</span></div>',
     unsafe_allow_html=True,
