@@ -272,6 +272,42 @@ def analyse(frame, scalp=False, current_price=None):
     }
 
 
+def combined_analysis(tf, raw, price, scalp=False):
+    """Closed-bar confluence; scores are rule matches, not probabilities."""
+    # Use higher timeframes for direction, M15 for setup and selected TF for entry.
+    required = list(dict.fromkeys(["H4", "H1", "M15", tf]))
+    by_tf = {v[0]: v for v in TFS.values()}
+    now = pd.Timestamp.now(tz="UTC")
+    results = {}
+    for name in required:
+        _, mins, days = by_tf[name]
+        data = raw if name == tf else candles_data(name, mins, days)
+        # Exclude forming bars; H4 aggregation can be incomplete.
+        closed = data.loc[data.index + pd.Timedelta(minutes=mins) <= now]
+        if len(closed) < 55:
+            raise ValueError(f"کندل بسته کافی برای {name} وجود ندارد.")
+        age = (now - (closed.index[-1] + pd.Timedelta(minutes=mins))).total_seconds()
+        if age > mins * 60 + 300:
+            raise ValueError(f"داده تایم‌فریم {name} قدیمی است.")
+        _, a = analyse(closed, scalp=(scalp and name == tf))
+        results[name] = a
+    # Trend, momentum and entry must agree. H4 and H1 are independent gates.
+    weights = {"H4": 25, "H1": 25, "M15": 25, "M5": 25, "D1": 25}
+    # Avoid double-counting when chart timeframe is itself a higher timeframe.
+    total = sum(weights[n] for n in required)
+    scores = {}
+    for side, trend in (("BUY", "صعودی"), ("SELL", "نزولی")):
+        scores[side] = round(100 * sum(weights[n] for n in required
+            if results[n]["trend"] == trend and results[n]["side"] == side) / total)
+    entry_ok = results[tf]["side"]
+    side = entry_ok if entry_ok in scores and scores[entry_ok] >= 75 else "WAIT"
+    if side != "WAIT":
+        trend = "صعودی" if side == "BUY" else "نزولی"
+        if any(results[n]["trend"] != trend for n in ("H4", "H1")):
+            side = "WAIT"
+    return side, max(scores.values()), results
+
+
 def detect_golden_levels(frame, current_price, max_levels=4):
     """Find nearby psychological round-number levels and confirmed swing zones."""
     recent = frame.tail(240).copy()
@@ -417,6 +453,18 @@ try:
         quote_time, bid, ask = latest_tick()
         price = (bid + ask) / 2
         df, signal = analyse(raw, scalp=(signal_mode == "اسکالپ"), current_price=price)
+        combined_error = None
+        try:
+            combined_side, combined_score, combined_details = combined_analysis(
+                tf, raw, price, scalp=(signal_mode == "اسکالپ"))
+        except Exception as exc:
+            combined_side, combined_score, combined_details = "WAIT", 0, {}
+            combined_error = str(exc)
+        # Never turn a conflicting single-timeframe signal into a trade.
+        signal["single_side"] = signal["side"]
+        if combined_side != signal["side"] or combined_side == "WAIT":
+            signal.update(side="WAIT", sl=None, tps=[])
+        signal["confidence"] = combined_score
 except Exception as error:
     st.error(f"خطا در دریافت داده Dukascopy: {error}")
     st.info("اتصال منبع و نصب بسته dukascopy-python را بررسی کنید. سپس تازه‌سازی دستی را بزنید.")
@@ -430,6 +478,9 @@ quote = {"price": price, "bid": bid, "ask": ask, "time": quote_time.isoformat(),
 price = quote["price"]
 support_levels, resistance_levels = detect_golden_levels(df, price)
 limit_setups = build_limit_setups(df, support_levels, resistance_levels, price)
+limit_setups = [x for x in limit_setups if
+    (x["side"] == "BUY LIMIT" and signal["side"] == "BUY") or
+    (x["side"] == "SELL LIMIT" and signal["side"] == "SELL")]
 candle_close = float(df.Close.iloc[-1])
 gap = abs(price - candle_close) / candle_close * 100 if candle_close else 999
 gap_limits = {
@@ -461,6 +512,16 @@ if stale:
         "tps": [],
         "trend": "نامشخص — داده نامعتبر",
     }
+
+st.markdown("### 🧠 تحلیل ترکیبی چند تایم‌فریم")
+if combined_error:
+    st.warning(f"تحلیل ترکیبی در دسترس نیست؛ سیگنال متوقف است: {combined_error}")
+else:
+    for name, result in combined_details.items():
+        st.caption(f"{name} · روند: {result['trend']} · تأیید: {result['side']}")
+    st.caption(f"امتیاز توافق تایم‌فریم‌ها: {combined_score}/100؛ درصد احتمال موفقیت نیست.")
+    if signal["side"] == "WAIT":
+        st.info("انتظار برای هماهنگی روند H4 و H1 و تأیید حداقل ۷۵٪ تایم‌فریم‌ها.")
 
 # Track limit ideas in this Streamlit session; suggestions never submit broker orders.
 # Similar entries on repeated refreshes are merged instead of creating duplicates.
@@ -501,6 +562,14 @@ for key, state in sorted(list(limit_states.items()),
         state["closed_at"] = now_limit.isoformat()
     else:
         seen_pending.add(group)
+
+# Retire pending suggestions that no longer pass the combined filter.
+for state in limit_states.values():
+    if state.get("status") == "در انتظار" and state.get("timeframe") == tf:
+        expected = "BUY LIMIT" if signal["side"] == "BUY" else "SELL LIMIT" if signal["side"] == "SELL" else None
+        if stale or state.get("side") != expected:
+            state["status"] = "جایگزین‌شده"
+            state["closed_at"] = now_limit.isoformat()
 
 if not stale and not market_closed:
     atr_now = float(df["ATR"].iloc[-1])
